@@ -7,12 +7,15 @@ Supports:
   - lewm              : LeWorldModel (JEPA + SIGReg + MPPI planning)
   - lewm_rl_modelfree : LeWM + Model-Free RL (PPO or SAC)
   - lewm_tdmpc2       : LeWM + TD-MPC2 (JEPA dynamics + Two-Hot Q/Reward + MPPI)
+  - hjepa_tdmpc2      : Hierarchical JEPA + TD-MPC2 (Micro/Macro JEPA + Hierarchical MPPI)
 
 Examples:
   uv run python scripts/train.py --algo gru_ppo --exp-name ppo_run
   uv run python scripts/train.py --algo lewm --exp-name lewm_wm
   uv run python scripts/train.py --algo lewm_rl_modelfree --exp-name lewm_ppo
   uv run python scripts/train.py --algo lewm_tdmpc2 --exp-name tdmpc2_run
+  uv run python scripts/train.py --algo hjepa_tdmpc2 --dataset outputs/datasets/ackbot_7stage_mixed_280k --start-stage 7
+  uv run python scripts/train.py --algo hjepa_tdmpc2 --preload-dataset outputs/datasets/ackbot_7stage_mixed_280k --offline-grad-steps 2000 --start-stage 7
 """
 
 from __future__ import annotations
@@ -82,8 +85,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sensor-noise", action="store_true", default=True, help="Enable sensory noise")
     parser.add_argument("--no-sensor-noise", action="store_false", dest="sensor_noise", help="Disable sensory noise")
     parser.add_argument("--warm-start", type=str, default=None, help="Full agent checkpoint to resume from")
-    parser.add_argument("--warm-start-wm", type=str, default=None, help="Pretrained LeWM checkpoint for `wm.*` weights")
-    parser.add_argument("--dataset", type=str, default=None, help="Offline `.npz` replay dataset for `lewm` pretraining")
+    parser.add_argument("--warm-start-wm", type=str, default=None, help="Pretrained world-model checkpoint for `wm.*` weights")
+    parser.add_argument("--dataset", type=str, default=None, help="Offline dataset (sharded dir or `.npz`) for pure offline training")
+    parser.add_argument("--preload-dataset", type=str, default=None, help="Offline dataset preloaded for offline-to-online replay mixing")
+    parser.add_argument("--offline-ratio", type=float, default=None, help="Offline batch fraction when --preload-dataset is used (default 0.5)")
+    parser.add_argument("--offline-grad-steps", type=int, default=0, help="Initial offline gradient steps before starting online rollouts")
+    parser.add_argument("--eval-episodes", type=int, default=None, help="Override deterministic eval episodes per stage")
     return parser.parse_args()
 
 
@@ -101,6 +108,8 @@ def load_combined_config(algo: str, algo_config_path: str | None, curriculum_pat
 def main() -> None:
     args = parse_args()
     cfg = load_combined_config(args.algo, args.config, args.curriculum_config)
+    if args.eval_episodes is not None:
+        cfg.setdefault("evaluation", {})["n_eval_episodes"] = int(args.eval_episodes)
     exp_name = args.exp_name or args.algo
 
     run_training(
@@ -119,6 +128,9 @@ def main() -> None:
         warm_start=args.warm_start,
         warm_start_wm=args.warm_start_wm,
         dataset_path=args.dataset,
+        preload_dataset_path=args.preload_dataset,
+        offline_ratio=args.offline_ratio,
+        offline_grad_steps=args.offline_grad_steps,
     )
 
 

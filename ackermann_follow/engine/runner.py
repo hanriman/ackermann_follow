@@ -16,7 +16,7 @@ from torch import optim
 
 from ackermann_follow.algos.registry import build_agent
 from ackermann_follow.buffers.rollout import RolloutBuffer
-from ackermann_follow.buffers.sequence_replay import SequenceReplayBuffer
+from ackermann_follow.buffers.sequence_replay import MixedReplaySampler, SequenceReplayBuffer
 from ackermann_follow.config import configure_cpu_threads, get_robot_config, select_device
 from ackermann_follow.engine.checkpoint import save_checkpoint
 from ackermann_follow.engine.curriculum import CurriculumTracker, parse_curriculum_config
@@ -116,8 +116,11 @@ def run_training(
     warm_start: str | None = None,
     warm_start_wm: str | None = None,
     dataset_path: str | None = None,
+    preload_dataset_path: str | None = None,
+    offline_ratio: float | None = None,
+    offline_grad_steps: int = 0,
 ) -> Path:
-    """Unified training loop for `gru_ppo`, `lewm`, `lewm_rl_modelfree`, and `lewm_tdmpc2`."""
+    """Unified training loop for `gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, and `hjepa_tdmpc2`."""
     algo_cfg = dict(cfg["algorithm"])
     eval_cfg = cfg.get("evaluation", {})
     curr_cfg = cfg.get("curriculum", {})
@@ -232,7 +235,7 @@ def run_training(
         recent_ep_rewards: list[float] = []
         num_iterations = max(1, total_timesteps // steps_per_iter)
 
-        # Offline world-model pretraining path (when --dataset is supplied for `lewm`)
+        # Offline world-model / TD-MPC2 training path (when --dataset is supplied)
         if dataset_path is not None:
             replay = SequenceReplayBuffer.load(dataset_path, device=device)
             print(f"[+] Loaded offline dataset {dataset_path} ({len(replay):,} transitions)")
@@ -241,11 +244,23 @@ def run_training(
                 losses = agent.update_from_replay(replay, optimizer, algo_cfg)
                 elapsed = max(1e-6, time.time() - start_time)
                 sps = int(global_step / elapsed)
+                extra_diag = ""
+                if "jepa_pred_lo" in losses and "jepa_pred_hi" in losses:
+                    extra_diag = (
+                        f" | JEPA(lo/hi): {losses['jepa_pred_lo']:.3f}/{losses['jepa_pred_hi']:.3f}"
+                    )
                 print(
                     f"Iter [{iteration:3d}/{num_iterations:3d}] | Step: {global_step:7,d} | "
-                    f"JEPA: {losses.get('loss_pi', 0.0):.4f} | Rew: {losses.get('loss_v', 0.0):.4f} | "
-                    f"z_std: {losses.get('entropy', 0.0):.3f} | {sps:,d} SPS"
+                    f"Loss(P): {losses.get('loss_pi', 0.0):+6.3f} | Loss(V): {losses.get('loss_v', 0.0):6.3f}"
+                    f"{extra_diag} | {sps:,d} SPS"
                 )
+                metrics_logger.tb.add_scalar("train/SPS", sps, global_step)
+                metrics_logger.tb.add_scalar("losses/policy_loss", losses.get("loss_pi", 0.0), global_step)
+                metrics_logger.tb.add_scalar("losses/value_loss", losses.get("loss_v", 0.0), global_step)
+                metrics_logger.tb.add_scalar("losses/entropy", losses.get("entropy", 0.0), global_step)
+                for k_extra, v_extra in losses.items():
+                    if k_extra not in ("loss_pi", "loss_v", "entropy"):
+                        metrics_logger.tb.add_scalar(f"losses/{k_extra}", v_extra, global_step)
                 ef: dict[str, str] = {}
                 if global_step % eval_freq < steps_per_iter or iteration == num_iterations:
                     best_eval_reward, ef = _run_periodic_eval(
@@ -304,7 +319,40 @@ def run_training(
                 if not is_on_policy
                 else None
             )
-            warmup_steps = int(algo_cfg.get("warmup_steps", 1024)) if not is_on_policy else 0
+            offline_replay = None
+            train_replay: Any = replay_buf
+            if (not is_on_policy) and preload_dataset_path is not None:
+                offline_replay = SequenceReplayBuffer.load(preload_dataset_path, device=device)
+                eff_offline_ratio = (
+                    float(offline_ratio)
+                    if offline_ratio is not None
+                    else float(algo_cfg.get("offline_ratio", 0.5))
+                )
+                train_replay = MixedReplaySampler(
+                    offline_replay=offline_replay,
+                    online_replay=replay_buf,
+                    offline_ratio=eff_offline_ratio,
+                    stage_balanced_offline=bool(algo_cfg.get("stage_balanced", False)),
+                )
+                print(
+                    f"[+] Preloaded offline replay {preload_dataset_path} "
+                    f"({len(offline_replay):,} transitions, offline_ratio={eff_offline_ratio:.2f})"
+                )
+                if int(offline_grad_steps) > 0:
+                    pre_cfg = dict(algo_cfg)
+                    pre_cfg["grad_steps_per_iter"] = int(offline_grad_steps)
+                    pre_losses = agent.update_from_replay(offline_replay, optimizer, pre_cfg)
+                    print(
+                        f"[+] Completed {int(offline_grad_steps)} offline pretrain grad steps | "
+                        f"Loss(P): {pre_losses.get('loss_pi', 0.0):+6.3f} | "
+                        f"Loss(V): {pre_losses.get('loss_v', 0.0):6.3f}"
+                    )
+
+            warmup_steps = (
+                0
+                if (is_on_policy or offline_replay is not None)
+                else int(algo_cfg.get("warmup_steps", 1024))
+            )
 
             def _on_graduate(grad_stage: int, unlocked: int) -> None:
                 nonlocal best_eval_reward
@@ -373,7 +421,16 @@ def run_training(
                         )
                     elif replay_buf is not None:
                         replay_buf.add(
-                            obs, actions, rewards, next_obs, terminateds, dones_ep, stage=active_stages
+                            obs,
+                            actions,
+                            rewards,
+                            next_obs,
+                            terminateds,
+                            dones_ep,
+                            stage=active_stages,
+                            in_fov=infos.get("target_in_fov", 0),
+                            target_dist=infos.get("target_dist", 0.0),
+                            min_lidar=infos.get("min_lidar", 3.0),
                         )
 
                     ep_rewards += rewards
@@ -410,8 +467,8 @@ def run_training(
                         next_values = agent.get_value(obs_t, hx=state).squeeze(-1).cpu().numpy()
                     rollout_buf.compute_returns_and_advantages(last_val=next_values, gamma=gamma, gae_lambda=gae_lambda)
                     losses = agent.update_on_policy(rollout_buf, optimizer, algo_cfg)
-                elif replay_buf is not None and global_step >= warmup_steps:
-                    losses = agent.update_from_replay(replay_buf, optimizer, algo_cfg)
+                elif train_replay is not None and global_step >= warmup_steps:
+                    losses = agent.update_from_replay(train_replay, optimizer, algo_cfg)
                 else:
                     losses = {"loss_pi": 0.0, "loss_v": 0.0, "entropy": 0.0}
 
@@ -428,6 +485,9 @@ def run_training(
                 metrics_logger.tb.add_scalar("losses/policy_loss", losses["loss_pi"], global_step)
                 metrics_logger.tb.add_scalar("losses/value_loss", losses["loss_v"], global_step)
                 metrics_logger.tb.add_scalar("losses/entropy", losses["entropy"], global_step)
+                for k_extra, v_extra in losses.items():
+                    if k_extra not in ("loss_pi", "loss_v", "entropy"):
+                        metrics_logger.tb.add_scalar(f"losses/{k_extra}", v_extra, global_step)
 
                 ef = {}
                 if global_step % eval_freq < steps_per_iter or iteration == num_iterations:

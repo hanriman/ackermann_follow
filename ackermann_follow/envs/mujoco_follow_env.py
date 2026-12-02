@@ -238,6 +238,10 @@ class MuJoCoAckermannFollowEnv(gym.Env):
         """Synchronize the maximum unlocked curriculum stage from the PPO trainer."""
         self.unlocked_stage = int(np.clip(unlocked_stage, 1, 7))
 
+    def set_sensor_noise(self, enabled: bool) -> None:
+        """Toggle training-time sensory & friction domain randomization on subsequent resets/steps."""
+        self.sensor_noise = bool(enabled)
+
     def _apply_stage_geometry(self, stage: int) -> None:
         """Enable only the active stage's obstacle geoms (Stages 5 & 6 share dead-end walls)."""
         for stg, bid in self._stage_bodies.items():

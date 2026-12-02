@@ -1,0 +1,57 @@
+# Multi-Quality, Stage-Balanced Trajectory Collection Config for H-JEPA + TD-MPC2
+output_dir: "outputs/datasets/ackbot_7stage_mixed_280k"
+total_steps: 280000          # 40,000 transitions per stage x 7 stages
+stages: [1, 2, 3, 4, 5, 6, 7]
+shard_size: 70000            # 4 compact float16 shards (~70 MB each)
+obs_dtype: "float16"
+num_envs: 6
+vec_env: "async"
+device: "cpu"
+seed: 77
+
+sources:
+  - name: "expert"
+    kind: "checkpoint"
+    weight: 0.40
+    checkpoint: "outputs/experiments/exp_20261124_232557_vm_7stage_sensory_v4/checkpoints/best_model.pt"
+    sensor_noise_prob: 0.50
+    action_noise:
+      type: "gaussian"
+      std_v: 0.03
+      std_steer: 0.02
+
+  - name: "noisy_expert"
+    kind: "checkpoint"
+    weight: 0.30
+    checkpoint: "outputs/experiments/exp_20261124_232557_vm_7stage_sensory_v4/checkpoints/best_model.pt"
+    sensor_noise_prob: 1.00
+    action_noise:
+      type: "ou_burst"
+      ou_theta: 0.20
+      ou_sigma_v: 0.16
+      ou_sigma_steer: 0.14
+      burst_prob: 0.04
+      burst_min_steps: 5
+      burst_max_steps: 14
+
+  - name: "mid_checkpoints"
+    kind: "checkpoint_pool"
+    weight: 0.20
+    checkpoints:
+      - "outputs/experiments/exp_20261124_183719_vm_7stage_sensory_v1/checkpoints/best_model.pt"
+      - "outputs/experiments/exp_20261124_190839_vm_7stage_sensory_v2/checkpoints/best_model.pt"
+      - "outputs/experiments/exp_20261124_205245_vm_7stage_sensory_v3/checkpoints/best_model.pt"
+    sensor_noise_prob: 0.50
+    action_noise:
+      type: "ou"
+      ou_theta: 0.25
+      ou_sigma_v: 0.08
+      ou_sigma_steer: 0.08
+
+  - name: "exploratory"
+    kind: "smooth_exploratory"
+    weight: 0.10
+    sensor_noise_prob: 0.50
+    primitive_min_steps: 8
+    primitive_max_steps: 30
+    uniform_random_prob: 0.25

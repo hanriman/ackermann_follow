@@ -1,0 +1,55 @@
+# Hierarchical JEPA + TD-MPC2 (2-level Micro/Macro JEPA + Two-Hot Q/Reward + Hierarchical MPPI)
+algo: "hjepa_tdmpc2"
+algorithm:
+  total_timesteps: 600000
+  num_envs: 6
+  n_steps: 256
+  buffer_capacity: 250000
+  warmup_steps: 4096
+  batch_size: 64
+  macro_stride: 5               # K = 5 steps (0.25 s per macro hop)
+  macro_horizon: 4              # 4 macro chunks -> H_total = 20 steps (1.0 s)
+  horizon: 20                   # Must equal macro_stride * macro_horizon
+  grad_steps_per_iter: 16
+  wm_pretrain_steps: 1000       # Train H-JEPA + reward/done before activating TD-Q + policy prior
+  stage_balanced: true          # Sample uniformly across present stages in replay
+  offline_ratio: 0.50           # Offline/online batch ratio when --preload-dataset is used
+  latent_dim_lo: 128
+  latent_dim_hi: 128
+  macro_act_dim: 32
+  predictor_hidden: 256
+  ema_tau: 0.99
+  q_ema_tau: 0.01
+  sigreg_coef: 0.25
+  pred_decay_lo: 0.90
+  pred_decay_hi: 0.90
+  macro_loss_weight: 1.0
+  use_recurrent_belief: true
+  num_bins: 101
+  vmin: -10.0
+  vmax: 10.0
+  jepa_coef: 2.0
+  reward_coef: 1.0
+  done_coef: 0.5
+  value_coef: 0.5
+  entropy_coef: 0.0001
+  planner_macro_steps: 3        # 5 micro hops + 3 macro hops = 20 steps (1.0 s) in 8 forward hops
+  planner_samples: 128
+  planner_elites: 24
+  planner_iterations: 3
+  num_pi_trajs: 16
+  temperature: 0.5
+  learning_rate: 0.0003
+  gamma: 0.99
+  max_grad_norm: 20.0
+
+evaluation:
+  eval_freq: 24576
+  n_eval_episodes: 2
+  save_best_only: false
+
+runtime:
+  vec_env: "sync"
+  torch_threads: "auto"
+
+device: "auto"

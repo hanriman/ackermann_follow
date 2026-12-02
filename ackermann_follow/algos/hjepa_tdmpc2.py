@@ -1,0 +1,616 @@
+"""
+H-JEPA + TD-MPC2 (`hjepa_tdmpc2`):
+Combines a 2-level Hierarchical JEPA world model (micro dt=0.05s + macro dT=K*0.05s)
+with multi-timescale TD-MPC2 learning and coupled Hierarchical MPPI planning:
+  - Level 1 (Micro): RewardHead_lo, TerminationHead_lo, Two-Hot TwinQ_lo (+ EMA), PolicyPrior_lo
+  - Level 2 (Macro): K-step chunk RewardHead_hi, TerminationHead_hi, Two-Hot TwinQ_hi (+ EMA), PolicyPrior_hi
+  - Test-time HierarchicalMPPIPlanner: K micro hops + H_macro_tail macro hops (~1.0 s lookahead in 8 hops)
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from ackermann_follow.algos.base import BaseAgent
+from ackermann_follow.config import RobotConfig
+from ackermann_follow.models.heads import (
+    RewardHead,
+    TanhGaussianActor,
+    TerminationHead,
+    TwinQNet,
+    two_hot_encode,
+)
+from ackermann_follow.models.world_models.hjepa import HJEPAWorldModel
+from ackermann_follow.planners.mppi import HierarchicalMPPIPlanner
+
+
+class HJEPATDMPC2Agent(BaseAgent):
+    """Joint Hierarchical JEPA World Model + Two-Timescale TD-MPC2 and Hierarchical MPPI."""
+
+    algo_name = "hjepa_tdmpc2"
+    training_mode = "off_policy"
+
+    def __init__(
+        self,
+        obs_dim: int | None = None,
+        act_dim: int = 2,
+        latent_dim_lo: int = 128,
+        latent_dim_hi: int = 128,
+        macro_stride: int = 5,
+        macro_act_dim: int = 32,
+        predictor_hidden: int = 256,
+        ema_tau: float = 0.99,
+        q_ema_tau: float = 0.01,
+        sigreg_coef: float = 0.25,
+        pred_decay_lo: float = 0.90,
+        pred_decay_hi: float = 0.90,
+        macro_loss_weight: float = 1.0,
+        use_recurrent_belief: bool = True,
+        num_bins: int = 101,
+        vmin: float = -10.0,
+        vmax: float = 10.0,
+        gamma: float = 0.99,
+        jepa_coef: float = 2.0,
+        reward_coef: float = 1.0,
+        done_coef: float = 0.5,
+        value_coef: float = 0.5,
+        entropy_coef: float = 1e-4,
+        macro_horizon: int = 4,
+        planner_macro_steps: int = 3,
+        planner_samples: int = 256,
+        planner_elites: int = 32,
+        planner_iterations: int = 4,
+        num_pi_trajs: int = 16,
+        temperature: float = 0.5,
+        wm_pretrain_steps: int = 0,
+        robot_cfg: RobotConfig | None = None,
+    ) -> None:
+        super().__init__(robot_cfg=robot_cfg)
+        cfg = self.robot_cfg
+        self.obs_dim = int(obs_dim if obs_dim is not None else cfg.obs_dim)
+        self.act_dim = int(act_dim)
+        self.latent_dim_lo = int(latent_dim_lo)
+        self.latent_dim_hi = int(latent_dim_hi)
+        self.macro_stride = int(macro_stride)
+        self.macro_act_dim = int(macro_act_dim)
+        self.q_ema_tau = float(q_ema_tau)
+        self.num_bins = int(num_bins)
+        self.vmin = float(vmin)
+        self.vmax = float(vmax)
+        self.gamma = float(gamma)
+        self.jepa_coef = float(jepa_coef)
+        self.reward_coef = float(reward_coef)
+        self.done_coef = float(done_coef)
+        self.value_coef = float(value_coef)
+        self.entropy_coef = float(entropy_coef)
+        self.macro_horizon = int(macro_horizon)
+        self.horizon = self.macro_stride * self.macro_horizon
+        self.wm_pretrain_steps = int(wm_pretrain_steps)
+        self.register_buffer("grad_step_count", torch.tensor(0, dtype=torch.long))
+
+        self.wm = HJEPAWorldModel(
+            obs_dim=self.obs_dim,
+            act_dim=self.act_dim,
+            latent_dim_lo=self.latent_dim_lo,
+            latent_dim_hi=self.latent_dim_hi,
+            macro_stride=self.macro_stride,
+            macro_act_dim=self.macro_act_dim,
+            predictor_hidden=predictor_hidden,
+            ema_tau=ema_tau,
+            sigreg_coef=sigreg_coef,
+            pred_decay_lo=pred_decay_lo,
+            pred_decay_hi=pred_decay_hi,
+            macro_loss_weight=macro_loss_weight,
+            use_recurrent_belief=use_recurrent_belief,
+            robot_cfg=cfg,
+        )
+
+        # Level 1 (Micro) TD-MPC2 heads
+        self.reward_head_lo = RewardHead(
+            latent_dim=self.latent_dim_lo,
+            act_dim=self.act_dim,
+            hidden_dim=256,
+            num_bins=self.num_bins,
+            vmin=self.vmin,
+            vmax=self.vmax,
+        )
+        self.termination_head_lo = TerminationHead(latent_dim=self.latent_dim_lo, hidden_dim=128)
+        self.q_net_lo = TwinQNet(
+            latent_dim=self.latent_dim_lo,
+            act_dim=self.act_dim,
+            hidden_dim=256,
+            num_bins=self.num_bins,
+            vmin=self.vmin,
+            vmax=self.vmax,
+        )
+        self.target_q_net_lo = copy.deepcopy(self.q_net_lo)
+        for p in self.target_q_net_lo.parameters():
+            p.requires_grad_(False)
+        self.policy_prior_lo = TanhGaussianActor(
+            self.latent_dim_lo + self.latent_dim_hi,
+            act_dim=self.act_dim,
+            hidden_dims=(256, 128),
+            state_dependent_std=True,
+            robot_cfg=cfg,
+        )
+
+        # Level 2 (Macro) TD-MPC2 heads (chunk-discounted reward, termination, value, macro prior)
+        self.reward_head_hi = RewardHead(
+            latent_dim=self.latent_dim_hi,
+            act_dim=self.macro_act_dim,
+            hidden_dim=256,
+            num_bins=self.num_bins,
+            vmin=self.vmin,
+            vmax=self.vmax,
+        )
+        self.termination_head_hi = TerminationHead(latent_dim=self.latent_dim_hi, hidden_dim=128)
+        self.q_net_hi = TwinQNet(
+            latent_dim=self.latent_dim_hi,
+            act_dim=self.macro_act_dim,
+            hidden_dim=256,
+            num_bins=self.num_bins,
+            vmin=self.vmin,
+            vmax=self.vmax,
+        )
+        self.target_q_net_hi = copy.deepcopy(self.q_net_hi)
+        for p in self.target_q_net_hi.parameters():
+            p.requires_grad_(False)
+        self.policy_prior_hi = TanhGaussianActor(
+            self.latent_dim_hi,
+            act_dim=self.act_dim,
+            hidden_dims=(256, 128),
+            state_dependent_std=True,
+            robot_cfg=cfg,
+        )
+
+        self.planner = HierarchicalMPPIPlanner(
+            act_dim=self.act_dim,
+            micro_horizon=self.macro_stride,
+            macro_tail_steps=int(planner_macro_steps),
+            macro_stride=self.macro_stride,
+            num_samples=planner_samples,
+            num_elites=planner_elites,
+            num_iterations=planner_iterations,
+            num_pi_trajs=num_pi_trajs,
+            temperature=temperature,
+            gamma=self.gamma,
+        )
+
+        self._init_kwargs = {
+            "obs_dim": self.obs_dim,
+            "act_dim": self.act_dim,
+            "latent_dim_lo": self.latent_dim_lo,
+            "latent_dim_hi": self.latent_dim_hi,
+            "macro_stride": self.macro_stride,
+            "macro_act_dim": self.macro_act_dim,
+            "predictor_hidden": int(predictor_hidden),
+            "ema_tau": float(ema_tau),
+            "q_ema_tau": self.q_ema_tau,
+            "sigreg_coef": float(sigreg_coef),
+            "pred_decay_lo": float(pred_decay_lo),
+            "pred_decay_hi": float(pred_decay_hi),
+            "macro_loss_weight": float(macro_loss_weight),
+            "use_recurrent_belief": bool(use_recurrent_belief),
+            "num_bins": self.num_bins,
+            "vmin": self.vmin,
+            "vmax": self.vmax,
+            "gamma": self.gamma,
+            "jepa_coef": self.jepa_coef,
+            "reward_coef": self.reward_coef,
+            "done_coef": self.done_coef,
+            "value_coef": self.value_coef,
+            "entropy_coef": self.entropy_coef,
+            "macro_horizon": self.macro_horizon,
+            "planner_macro_steps": int(planner_macro_steps),
+            "planner_samples": int(planner_samples),
+            "planner_elites": int(planner_elites),
+            "planner_iterations": int(planner_iterations),
+            "num_pi_trajs": int(num_pi_trajs),
+            "temperature": float(temperature),
+            "wm_pretrain_steps": self.wm_pretrain_steps,
+        }
+
+    def export_metadata(self) -> dict[str, Any]:
+        return dict(self._init_kwargs)
+
+    def load_world_model_weights(self, wm_ckpt_path: str) -> None:
+        """Initialize `self.wm` from a pretrained H-JEPA (or compatible) checkpoint."""
+        ckpt = torch.load(wm_ckpt_path, map_location=self.v_min.device, weights_only=False)
+        sd = (
+            ckpt["model_state_dict"]
+            if isinstance(ckpt, dict) and "model_state_dict" in ckpt
+            else ckpt
+        )
+        wm_sd = {k[len("wm.") :]: v for k, v in sd.items() if k.startswith("wm.")}
+        if wm_sd:
+            self.wm.load_state_dict(wm_sd, strict=False)
+
+    def init_state(
+        self, batch_size: int = 1, device: torch.device | None = None
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        if device is None:
+            device = self.v_min.device
+        belief = self.wm.init_belief(batch_size, device)
+        prev_act = torch.zeros((batch_size, self.act_dim), dtype=torch.float32, device=device)
+        self.planner.reset()
+        return (belief, prev_act)
+
+    def reset_state_mask(
+        self,
+        state: tuple[torch.Tensor | None, torch.Tensor] | None,
+        done_mask: np.ndarray | torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor] | None:
+        self.planner.reset_mask(done_mask)
+        return super().reset_state_mask(state, done_mask)
+
+    @torch.no_grad()
+    def act(
+        self,
+        obs: torch.Tensor,
+        state: tuple[torch.Tensor | None, torch.Tensor] | None = None,
+        deterministic: bool = True,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, torch.Tensor]]:
+        bsz = obs.shape[0]
+        if state is None:
+            belief, prev_act = self.init_state(bsz, obs.device)
+        else:
+            belief, prev_act = state
+
+        z_lo, z_hi, next_belief = self.wm.step_belief(obs, prev_action_norm=prev_act, belief=belief)
+        norm_act = self.planner.plan(
+            z_lo_0=z_lo,
+            z_hi_0=z_hi,
+            predict_lo_fn=self.wm.predict_next_lo,
+            predict_hi_fn=self.wm.predict_next_hi,
+            macro_act_chunk_fn=self.wm.macro_action_encoder,
+            macro_act_const_fn=self.wm.macro_action_encoder.encode_constant,
+            reward_lo_fn=self.reward_head_lo,
+            reward_hi_fn=self.reward_head_hi,
+            value_hi_fn=self.q_net_hi.min_q,
+            value_lo_fn=self.q_net_lo.min_q,
+            policy_lo_fn=lambda zl, zh: self.policy_prior_lo.deterministic(
+                torch.cat([zl, zh], dim=-1), return_physical=False
+            ),
+            policy_hi_fn=lambda zh: self.policy_prior_hi.deterministic(zh, return_physical=False),
+            term_lo_fn=self.termination_head_lo,
+            term_hi_fn=self.termination_head_hi,
+            deterministic=deterministic,
+        )
+        phys_act = self.scale_action(norm_act)
+        return phys_act, (next_belief, norm_act)
+
+    def _compute_wm_and_q_losses(
+        self, batch: dict[str, torch.Tensor], rl_enabled: bool = True
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, float]]:
+        obs_seq = batch["obs"]
+        next_obs_seq = batch["next_obs"]
+        act_norm_seq = self.unscale_action(batch["actions"]).clamp(-1.0, 1.0)
+        rewards = batch["rewards"]
+        terminateds = batch["terminateds"]
+        ep_dones = batch["episode_dones"]
+        valid_mask = batch["valid_mask"]
+
+        h_total, bsz, _ = obs_seq.shape
+        k = self.macro_stride
+        n_macro = h_total // k
+        used_len = n_macro * k
+
+        # 1. Two-level H-JEPA prediction + dual SIGReg
+        jepa_loss, jepa_info = self.wm.compute_hjepa_loss(
+            obs_seq=obs_seq,
+            next_obs_seq=next_obs_seq,
+            actions_norm_seq=act_norm_seq,
+            valid_mask=valid_mask,
+            episode_dones=ep_dones,
+        )
+
+        z_lo_state = jepa_info["z_lo_state_seq"]
+        z_hi_state = jepa_info["z_hi_state_seq"]
+        pred_lo = jepa_info["pred_lo"]  # [K, B, D_lo]
+        pred_hi = jepa_info["pred_hi"]  # [M, B, D_hi]
+        u_seq = jepa_info["u_seq"]  # [M, B, D_u]
+        macro_jepa_mask = jepa_info["macro_jepa_mask"]  # [M, B]
+        macro_chunk_mask = jepa_info["macro_chunk_mask"]  # [M, B]
+
+        z_lo_rollout = torch.cat([z_lo_state[:1], pred_lo[:-1]], dim=0)  # [K, B, D_lo]
+        z_hi_rollout = torch.cat([z_hi_state[:1], pred_hi[:-1]], dim=0)  # [M, B, D_hi]
+
+        lo_step_w = torch.tensor(
+            [math.pow(self.wm.pred_decay_lo, t) for t in range(k)],
+            dtype=obs_seq.dtype,
+            device=obs_seq.device,
+        ).unsqueeze(-1)
+        lo_weights = valid_mask[:k] * lo_step_w
+
+        hi_step_w = torch.tensor(
+            [math.pow(self.wm.pred_decay_hi, m) for m in range(n_macro)],
+            dtype=obs_seq.dtype,
+            device=obs_seq.device,
+        ).unsqueeze(-1)
+        hi_chunk_weights = macro_chunk_mask * hi_step_w
+
+        # 2. Level 1 (Micro) Two-Hot Reward & Termination Loss
+        rew_lo_logits = self.reward_head_lo.forward_logits(z_lo_rollout, act_norm_seq[:k])
+        rew_lo_tgt = two_hot_encode(
+            rewards[:k], num_bins=self.num_bins, vmin=self.vmin, vmax=self.vmax
+        )
+        rew_lo_ce = -(rew_lo_tgt * F.log_softmax(rew_lo_logits, dim=-1)).sum(dim=-1)
+        rew_lo_loss = (rew_lo_ce * lo_weights).sum() / lo_weights.sum().clamp_min(1.0)
+
+        done_lo_logits = self.termination_head_lo.forward_logit(pred_lo)
+        done_lo_bce = F.binary_cross_entropy_with_logits(
+            done_lo_logits, terminateds[:k], reduction="none"
+        )
+        done_lo_loss = (done_lo_bce * lo_weights).sum() / lo_weights.sum().clamp_min(1.0)
+
+        # 3. Level 2 (Macro) Chunk-Discounted Reward & Termination Loss
+        rew_chunks = rewards[:used_len].reshape(n_macro, k, bsz)
+        term_chunks = terminateds[:used_len].reshape(n_macro, k, bsz)
+        valid_chunks = valid_mask[:used_len].reshape(n_macro, k, bsz)
+        gamma_pows = torch.tensor(
+            [math.pow(self.gamma, j) for j in range(k)],
+            dtype=obs_seq.dtype,
+            device=obs_seq.device,
+        ).view(1, k, 1)
+        chunk_rewards = (rew_chunks * valid_chunks * gamma_pows).sum(dim=1)  # [M, B]
+        chunk_terms = (term_chunks * valid_chunks).amax(dim=1).clamp(0.0, 1.0)  # [M, B]
+
+        rew_hi_logits = self.reward_head_hi.forward_logits(z_hi_rollout, u_seq)
+        rew_hi_tgt = two_hot_encode(
+            chunk_rewards, num_bins=self.num_bins, vmin=self.vmin, vmax=self.vmax
+        )
+        rew_hi_ce = -(rew_hi_tgt * F.log_softmax(rew_hi_logits, dim=-1)).sum(dim=-1)
+        rew_hi_loss = (rew_hi_ce * hi_chunk_weights).sum() / hi_chunk_weights.sum().clamp_min(1.0)
+
+        done_hi_logits = self.termination_head_hi.forward_logit(pred_hi)
+        done_hi_bce = F.binary_cross_entropy_with_logits(
+            done_hi_logits, chunk_terms, reduction="none"
+        )
+        done_hi_loss = (done_hi_bce * hi_chunk_weights).sum() / hi_chunk_weights.sum().clamp_min(1.0)
+
+        rew_loss = rew_lo_loss + rew_hi_loss
+        done_loss = done_lo_loss + done_hi_loss
+
+        # 4. Two-Level Two-Hot TD Value Losses (optional during WM pretrain warmup)
+        td_loss = obs_seq.new_zeros(())
+        if rl_enabled:
+            # Micro TD targets
+            with torch.no_grad():
+                z_lo_next_tgt = self.wm.encode_target_lo(next_obs_seq[:k])
+                z_hi_next_lo_tgt = self.wm.encode_target_hi(next_obs_seq[:k])
+                next_lo_act, _, _, _ = self.policy_prior_lo.sample(
+                    torch.cat([z_lo_next_tgt, z_hi_next_lo_tgt], dim=-1), return_physical=False
+                )
+                next_q_lo = self.target_q_net_lo.min_q(z_lo_next_tgt, next_lo_act)
+                td_lo_scalar = rewards[:k] + self.gamma * (1.0 - terminateds[:k]) * next_q_lo
+                td_lo_two_hot = two_hot_encode(
+                    td_lo_scalar, num_bins=self.num_bins, vmin=self.vmin, vmax=self.vmax
+                )
+
+            q1_lo_l, q2_lo_l = self.q_net_lo.forward_logits(z_lo_rollout, act_norm_seq[:k])
+            q_lo_ce = -(td_lo_two_hot * F.log_softmax(q1_lo_l, dim=-1)).sum(dim=-1) - (
+                td_lo_two_hot * F.log_softmax(q2_lo_l, dim=-1)
+            ).sum(dim=-1)
+            td_lo_loss = (q_lo_ce * lo_weights).sum() / lo_weights.sum().clamp_min(1.0)
+
+            # Macro TD targets (gamma^K discounting, masking mid-chunk truncations cleanly)
+            macro_end_idx = [(m + 1) * k - 1 for m in range(n_macro)]
+            macro_td_mask = torch.maximum(macro_jepa_mask, macro_chunk_mask * chunk_terms)
+            hi_td_weights = macro_td_mask * hi_step_w
+            with torch.no_grad():
+                z_hi_next_tgt = self.wm.encode_target_hi(next_obs_seq[macro_end_idx])
+                next_hi_act, _, _, _ = self.policy_prior_hi.sample(
+                    z_hi_next_tgt, return_physical=False
+                )
+                next_u_hi = self.wm.macro_action_encoder.encode_constant(next_hi_act)
+                next_q_hi = self.target_q_net_hi.min_q(z_hi_next_tgt, next_u_hi)
+                td_hi_scalar = (
+                    chunk_rewards + (self.gamma ** k) * (1.0 - chunk_terms) * next_q_hi
+                )
+                td_hi_two_hot = two_hot_encode(
+                    td_hi_scalar, num_bins=self.num_bins, vmin=self.vmin, vmax=self.vmax
+                )
+
+            q1_hi_l, q2_hi_l = self.q_net_hi.forward_logits(z_hi_rollout, u_seq)
+            q_hi_ce = -(td_hi_two_hot * F.log_softmax(q1_hi_l, dim=-1)).sum(dim=-1) - (
+                td_hi_two_hot * F.log_softmax(q2_hi_l, dim=-1)
+            ).sum(dim=-1)
+            td_hi_loss = (q_hi_ce * hi_td_weights).sum() / hi_td_weights.sum().clamp_min(1.0)
+            td_loss = td_lo_loss + td_hi_loss
+
+        wm_q_loss = (
+            self.jepa_coef * jepa_loss
+            + self.reward_coef * rew_loss
+            + self.done_coef * done_loss
+            + self.value_coef * td_loss
+        )
+        ctx = {
+            "z_lo_rollout": z_lo_rollout.detach(),
+            "z_hi_ctx_lo": z_hi_state[0].detach().unsqueeze(0).expand(k, bsz, self.latent_dim_hi),
+            "z_hi_rollout": z_hi_rollout.detach(),
+            "lo_weights": lo_weights,
+            "hi_weights": hi_chunk_weights,
+        }
+        metrics = {
+            "loss_v": float(td_loss.item() if rl_enabled else rew_loss.item()),
+            "jepa_pred_lo": float(jepa_info["jepa_pred_lo"].item()),
+            "jepa_pred_hi": float(jepa_info["jepa_pred_hi"].item()),
+            "sigreg_lo": float(jepa_info["sigreg_lo"].item()),
+            "sigreg_hi": float(jepa_info["sigreg_hi"].item()),
+            "rew_loss": float(rew_loss.item()),
+            "done_loss": float(done_loss.item()),
+            "z_lo_std": float(jepa_info["z_lo_std"].item()),
+            "z_hi_std": float(jepa_info["z_hi_std"].item()),
+        }
+        return wm_q_loss, ctx, metrics
+
+    def _compute_policy_loss(
+        self, ctx: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, float]:
+        z_lo_pi = ctx["z_lo_rollout"]
+        z_hi_ctx = ctx["z_hi_ctx_lo"]
+        z_hi_pi = ctx["z_hi_rollout"]
+        lo_w = ctx["lo_weights"]
+        hi_w = ctx["hi_weights"]
+
+        # Micro policy prior maximizes Q_lo + entropy
+        pi_lo_act, _, pi_lo_ent, _ = self.policy_prior_lo.sample(
+            torch.cat([z_lo_pi, z_hi_ctx], dim=-1), return_physical=False
+        )
+        q_lo_pi = self.q_net_lo.min_q(z_lo_pi, pi_lo_act)
+        pi_lo_loss = (-(q_lo_pi + self.entropy_coef * pi_lo_ent) * lo_w).sum() / lo_w.sum().clamp_min(1.0)
+
+        # Macro policy prior maximizes Q_hi + entropy via shared MacroActionEncoder
+        pi_hi_act, _, pi_hi_ent, _ = self.policy_prior_hi.sample(z_hi_pi, return_physical=False)
+        u_hi_pi = self.wm.macro_action_encoder.encode_constant(pi_hi_act)
+        q_hi_pi = self.q_net_hi.min_q(z_hi_pi, u_hi_pi)
+        pi_hi_loss = (-(q_hi_pi + self.entropy_coef * pi_hi_ent) * hi_w).sum() / hi_w.sum().clamp_min(1.0)
+
+        ent_mean = float(0.5 * (pi_lo_ent.mean().item() + pi_hi_ent.mean().item()))
+        return pi_lo_loss + pi_hi_loss, ent_mean
+
+    def compute_loss(
+        self, batch: dict[str, torch.Tensor], rl_enabled: bool = True
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Compute combined loss (convenient for tests/diagnostics)."""
+        wm_q_loss, ctx, metrics = self._compute_wm_and_q_losses(batch, rl_enabled=rl_enabled)
+        if rl_enabled:
+            pi_loss, ent_mean = self._compute_policy_loss(ctx)
+            total_loss = wm_q_loss + pi_loss
+            metrics["loss_pi"] = float(pi_loss.item())
+            metrics["entropy"] = ent_mean
+        else:
+            total_loss = wm_q_loss
+            metrics["loss_pi"] = float(wm_q_loss.item())
+            metrics["entropy"] = float(metrics["z_lo_std"])
+        return total_loss, metrics
+
+    def update_from_replay(
+        self,
+        replay: Any,
+        optimizer: torch.optim.Optimizer,
+        algo_cfg: dict[str, Any],
+    ) -> dict[str, float]:
+        batch_size = int(algo_cfg.get("batch_size", 64))
+        horizon = int(algo_cfg.get("horizon", self.horizon))
+        if horizon < self.macro_stride:
+            horizon = self.horizon
+        grad_steps = int(algo_cfg.get("grad_steps_per_iter", 16))
+        max_grad_norm = float(algo_cfg.get("max_grad_norm", 20.0))
+        stage_balanced = bool(algo_cfg.get("stage_balanced", False))
+
+        if not replay.can_sample(horizon):
+            return {"loss_pi": 0.0, "loss_v": 0.0, "entropy": 0.0}
+
+        frozen_for_pi = [
+            *self.q_net_lo.parameters(),
+            *self.q_net_hi.parameters(),
+            *self.wm.macro_action_encoder.parameters(),
+        ]
+
+        agg: dict[str, list[float]] = {}
+        for _ in range(grad_steps):
+            rl_enabled = int(self.grad_step_count.item()) >= self.wm_pretrain_steps
+            batch = replay.sample_sequences(
+                batch_size=batch_size, horizon=horizon, stage_balanced=stage_balanced
+            )
+            wm_q_loss, ctx, metrics = self._compute_wm_and_q_losses(batch, rl_enabled=rl_enabled)
+            if not torch.isfinite(wm_q_loss):
+                continue
+
+            optimizer.zero_grad()
+            wm_q_loss.backward()
+
+            if rl_enabled:
+                # Freeze Q networks & MacroActionEncoder during policy-prior backward pass
+                prev_flags = [p.requires_grad for p in frozen_for_pi]
+                for p in frozen_for_pi:
+                    p.requires_grad_(False)
+                try:
+                    pi_loss, ent_mean = self._compute_policy_loss(ctx)
+                    if torch.isfinite(pi_loss):
+                        pi_loss.backward()
+                        metrics["loss_pi"] = float(pi_loss.item())
+                        metrics["entropy"] = ent_mean
+                    else:
+                        metrics["loss_pi"] = 0.0
+                        metrics["entropy"] = 0.0
+                finally:
+                    for p, flag in zip(frozen_for_pi, prev_flags):
+                        p.requires_grad_(flag)
+            else:
+                metrics["loss_pi"] = float(wm_q_loss.item())
+                metrics["entropy"] = float(metrics["z_lo_std"])
+
+            nn.utils.clip_grad_norm_(self.parameters(), max_grad_norm)
+            optimizer.step()
+            self.grad_step_count.add_(1)
+
+            self.wm.update_ema()
+            with torch.no_grad():
+                for net, tgt in (
+                    (self.q_net_lo, self.target_q_net_lo),
+                    (self.q_net_hi, self.target_q_net_hi),
+                ):
+                    for p, p_tgt in zip(net.parameters(), tgt.parameters()):
+                        p_tgt.data.mul_(1.0 - self.q_ema_tau).add_(p.data, alpha=self.q_ema_tau)
+
+            for k_m, v_m in metrics.items():
+                agg.setdefault(k_m, []).append(v_m)
+
+        return (
+            {k_m: float(sum(vs) / len(vs)) for k_m, vs in agg.items()}
+            if agg
+            else {"loss_pi": 0.0, "loss_v": 0.0, "entropy": 0.0}
+        )
+
+
+def build_hjepa_tdmpc2_from_cfg(
+    obs_dim: int,
+    act_dim: int,
+    algo_cfg: dict[str, Any],
+    robot_cfg: RobotConfig | None = None,
+) -> HJEPATDMPC2Agent:
+    macro_stride = int(algo_cfg.get("macro_stride", 5))
+    macro_horizon = int(algo_cfg.get("macro_horizon", 4))
+    return HJEPATDMPC2Agent(
+        obs_dim=obs_dim,
+        act_dim=act_dim,
+        latent_dim_lo=int(algo_cfg.get("latent_dim_lo", 128)),
+        latent_dim_hi=int(algo_cfg.get("latent_dim_hi", 128)),
+        macro_stride=macro_stride,
+        macro_act_dim=int(algo_cfg.get("macro_act_dim", 32)),
+        predictor_hidden=int(algo_cfg.get("predictor_hidden", 256)),
+        ema_tau=float(algo_cfg.get("ema_tau", 0.99)),
+        q_ema_tau=float(algo_cfg.get("q_ema_tau", 0.01)),
+        sigreg_coef=float(algo_cfg.get("sigreg_coef", 0.25)),
+        pred_decay_lo=float(algo_cfg.get("pred_decay_lo", 0.90)),
+        pred_decay_hi=float(algo_cfg.get("pred_decay_hi", 0.90)),
+        macro_loss_weight=float(algo_cfg.get("macro_loss_weight", 1.0)),
+        use_recurrent_belief=bool(algo_cfg.get("use_recurrent_belief", True)),
+        num_bins=int(algo_cfg.get("num_bins", 101)),
+        vmin=float(algo_cfg.get("vmin", -10.0)),
+        vmax=float(algo_cfg.get("vmax", 10.0)),
+        gamma=float(algo_cfg.get("gamma", 0.99)),
+        jepa_coef=float(algo_cfg.get("jepa_coef", 2.0)),
+        reward_coef=float(algo_cfg.get("reward_coef", 1.0)),
+        done_coef=float(algo_cfg.get("done_coef", 0.5)),
+        value_coef=float(algo_cfg.get("value_coef", 0.5)),
+        entropy_coef=float(algo_cfg.get("entropy_coef", 1e-4)),
+        macro_horizon=macro_horizon,
+        planner_macro_steps=int(algo_cfg.get("planner_macro_steps", 3)),
+        planner_samples=int(algo_cfg.get("planner_samples", 256)),
+        planner_elites=int(algo_cfg.get("planner_elites", 32)),
+        planner_iterations=int(algo_cfg.get("planner_iterations", 4)),
+        num_pi_trajs=int(algo_cfg.get("num_pi_trajs", 16)),
+        temperature=float(algo_cfg.get("temperature", 0.5)),
+        wm_pretrain_steps=int(algo_cfg.get("wm_pretrain_steps", 0)),
+        robot_cfg=robot_cfg,
+    )

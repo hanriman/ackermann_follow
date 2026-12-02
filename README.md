@@ -1,6 +1,6 @@
 # Ackermann Follow (MuJoCo)
 
-Clean MuJoCo-native workspace for 4-wheel Ackermann target following with modular RL & World-Model algorithms (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`) over a `490-D` sensor input (`64` front camera depth rays + `64` RGB-D target-detection mask rays + `360` planar LiDAR rays + `2` proprioception states).
+Clean MuJoCo-native workspace for 4-wheel Ackermann target following with modular RL & World-Model algorithms (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`) over a `490-D` sensor input (`64` front camera depth rays + `64` RGB-D target-detection mask rays + `360` planar LiDAR rays + `2` proprioception states).
 
 ## Directory Structure
 
@@ -71,10 +71,15 @@ uv run python scripts/train.py --algo gru_ppo --exp-name m4_ppo --device auto --
 uv run python scripts/train.py --algo lewm --exp-name m4_lewm --device auto
 uv run python scripts/train.py --algo lewm_rl_modelfree --exp-name m4_lewm_ppo --device auto
 uv run python scripts/train.py --algo lewm_tdmpc2 --exp-name m4_tdmpc2 --device auto
+uv run python scripts/train.py --algo hjepa_tdmpc2 --exp-name m4_hjepa_tdmpc2 --device auto
 
-# Collect offline multi-stage dataset and pretrain LeWM (JEPA)
-uv run python scripts/collect_data.py --steps 50000 --output outputs/datasets/mixed_7stage.npz
-uv run python scripts/train.py --algo lewm --dataset outputs/datasets/mixed_7stage.npz --exp-name lewm_offline
+# Collect stage-balanced, mixed-quality 7-stage dataset (sharded float16 + report)
+uv run python scripts/collect_data.py --config configs/data_collection.yaml --preset smoke
+uv run python scripts/collect_data.py --config configs/data_collection.yaml
+
+# Offline pretrain & offline-to-online fine-tune H-JEPA + TD-MPC2
+uv run python scripts/train.py --algo hjepa_tdmpc2 --dataset outputs/datasets/ackbot_7stage_mixed_280k --start-stage 7 --exp-name hjepa_offline
+uv run python scripts/train.py --algo hjepa_tdmpc2 --preload-dataset outputs/datasets/ackbot_7stage_mixed_280k --offline-grad-steps 2000 --start-stage 7 --exp-name hjepa_o2o
 
 # Legacy PPO training on headless Linux VM (6 CPU cores, 12 GB RAM)
 uv run python scripts/train_ppo.py --exp-name vm_ppo --device cpu --vec-env async --num-envs 6 --torch-threads 2

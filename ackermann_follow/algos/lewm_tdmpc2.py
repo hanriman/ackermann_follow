@@ -162,6 +162,18 @@ class LeWMTDMPC2Agent(BaseAgent):
     def export_metadata(self) -> dict[str, Any]:
         return dict(self._init_kwargs)
 
+    def load_world_model_weights(self, wm_ckpt_path: str) -> None:
+        """Initialize `self.wm` from a pretrained `lewm` checkpoint."""
+        ckpt = torch.load(wm_ckpt_path, map_location=self.v_min.device, weights_only=False)
+        sd = (
+            ckpt["model_state_dict"]
+            if isinstance(ckpt, dict) and "model_state_dict" in ckpt
+            else ckpt
+        )
+        wm_sd = {k[len("wm.") :]: v for k, v in sd.items() if k.startswith("wm.")}
+        if wm_sd:
+            self.wm.load_state_dict(wm_sd, strict=False)
+
     def init_state(self, batch_size: int = 1, device: torch.device | None = None) -> tuple[torch.Tensor | None, torch.Tensor]:
         if device is None:
             device = self.v_min.device
