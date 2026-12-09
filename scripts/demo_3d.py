@@ -9,7 +9,7 @@ Features:
       1. Auto Demo Show: Autonomous bipedal walker + trained AckBot across Stages 1..7.
       2. Human Game Control: Control the human target with WASD / Arrow keys (+ Shift sprint)
          with camera-relative steering and smooth wall sliding while AckBot tracks you!
-  - Live 3D sensor overlays (360-deg LiDAR hits, 85-deg camera FOV fan, 0.80m goal ring, trails),
+  - Live 3D sensor overlays (360-deg LiDAR hits, 85-deg camera FOV fan, 1.00m goal ring, trails),
     multiple camera presets (`C`), mouse orbit/pan/zoom, and Robot Front-Cam Picture-in-Picture (`P`).
   - Optional headless 3D MP4 demo video export (`--record outputs/video/demo_3d.mp4`).
 
@@ -389,7 +389,7 @@ def append_3d_overlays(
     robot_trail: list[tuple[float, float]],
     human_trail: list[tuple[float, float]],
 ) -> None:
-    """Inject 3D LiDAR hits, 85-deg camera FOV rays, 0.80m goal ring, and trails into `scn`."""
+    """Inject 3D LiDAR hits, 85-deg camera FOV rays, 1.00m goal ring, and trails into `scn`."""
     cfg = env.cfg
     rx, ry, ryaw, _, _ = env._get_robot_pose_and_vel()
     hx, hy = env.target.x, env.target.y
@@ -402,7 +402,7 @@ def append_3d_overlays(
     cam_mask = obs[cam_end:mask_end]
     lidar_dists = cfg.denormalize_lidar(obs[mask_end:lidar_end])
 
-    # 1. Target follow ring (0.80 m ideal distance around human)
+    # 1. Target follow ring (1.00 m ideal distance around human)
     in_fov = bool(info.get("target_in_fov", False))
     coll = bool(info.get("collision", False))
     ring_col = (0.95, 0.25, 0.20, 0.90) if coll else ((0.18, 0.88, 0.45, 0.80) if in_fov else (0.96, 0.78, 0.16, 0.80))
@@ -1020,7 +1020,7 @@ def run_interactive_3d(
             top_left = (
                 f"MODE: {mode_label}\n"
                 f"Stage {env.stage}/7: {STAGE_NAMES[env.stage]} | Step {env._step_count}/{env.max_steps}\n"
-                f"Status: {status_str} | Dist: {info.get('target_dist', 0.0):.2f} m (goal 0.80 m)\n"
+                f"Status: {status_str} | Dist: {info.get('target_dist', 0.0):.2f} m (goal {env.cfg.target_follow_distance:.2f} m)\n"
                 f"AckBot: v={v_fwd:+.2f} m/s | steer={math.degrees(steer_c):+.1f} deg | Return={ep_ret:+.1f}\n"
                 f"Human : v={env.target.speed:.2f} m/s{sprint_tag} | Camera: {CAMERA_NAMES[state['cam_preset']]}"
                 f"{rec_line}"

@@ -286,7 +286,7 @@ class TopDownRenderer:
         )
         draw.text(
             (24, 48),
-            f"Dist: {dist:4.2f} m (goal 0.80 m) | v={v_fwd:+.2f} m/s | steer={math.degrees(steer_c):+5.1f} deg",
+            f"Dist: {dist:4.2f} m (goal {cfg.target_follow_distance:.2f} m) | v={v_fwd:+.2f} m/s | steer={math.degrees(steer_c):+5.1f} deg",
             fill=(200, 210, 222),
             font=self.font_sm,
         )

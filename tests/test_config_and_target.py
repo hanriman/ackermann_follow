@@ -29,20 +29,23 @@ def test_robot_config_normalization_roundtrip():
 
 def test_get_robot_config_cache_isolation(tmp_path):
     default_cfg = get_robot_config()
+    assert default_cfg.target_follow_distance == 1.00
     custom_yaml = tmp_path / "custom_robot.yaml"
     custom_yaml.write_text(
-        "kinematics:\n  max_linear_speed: 1.25\n  min_linear_speed: -0.50\n",
+        "kinematics:\n  max_linear_speed: 1.25\n  min_linear_speed: -0.50\nfollowing:\n  target_distance: 1.50\n",
         encoding="utf-8",
     )
 
     custom_cfg = get_robot_config(custom_yaml)
     assert custom_cfg.v_max == 1.25
     assert custom_cfg.v_min == -0.50
+    assert custom_cfg.target_follow_distance == 1.50
 
     # Subsequent default call must NOT be polluted by custom_yaml
     default_again = get_robot_config()
     assert default_again.v_max == default_cfg.v_max
     assert default_again.v_min == default_cfg.v_min
+    assert default_again.target_follow_distance == 1.00
 
 
 def test_configure_cpu_threads():

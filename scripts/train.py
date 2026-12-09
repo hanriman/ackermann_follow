@@ -91,6 +91,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--offline-ratio", type=float, default=None, help="Offline batch fraction when --preload-dataset is used (default 0.5)")
     parser.add_argument("--offline-grad-steps", type=int, default=0, help="Initial offline gradient steps before starting online rollouts")
     parser.add_argument("--eval-episodes", type=int, default=None, help="Override deterministic eval episodes per stage")
+    parser.add_argument("--eval-freq", type=int, default=None, help="Override periodic evaluation step frequency")
+    parser.add_argument("--bc-coef", type=float, default=None, help="Override H-JEPA TD3+BC policy anchoring weight")
+    parser.add_argument("--cql-coef", type=float, default=None, help="Override H-JEPA CQL-lite OOD Q penalty weight")
+    parser.add_argument("--wm-pretrain-steps", type=int, default=None, help="Override H-JEPA WM-only warm-up grad steps")
     return parser.parse_args()
 
 
@@ -110,6 +114,14 @@ def main() -> None:
     cfg = load_combined_config(args.algo, args.config, args.curriculum_config)
     if args.eval_episodes is not None:
         cfg.setdefault("evaluation", {})["n_eval_episodes"] = int(args.eval_episodes)
+    if args.eval_freq is not None:
+        cfg.setdefault("evaluation", {})["eval_freq"] = int(args.eval_freq)
+    if args.bc_coef is not None:
+        cfg.setdefault("algorithm", {})["bc_coef"] = float(args.bc_coef)
+    if args.cql_coef is not None:
+        cfg.setdefault("algorithm", {})["cql_coef"] = float(args.cql_coef)
+    if args.wm_pretrain_steps is not None:
+        cfg.setdefault("algorithm", {})["wm_pretrain_steps"] = int(args.wm_pretrain_steps)
     exp_name = args.exp_name or args.algo
 
     run_training(

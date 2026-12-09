@@ -32,13 +32,20 @@ algorithm:
   reward_coef: 1.0
   done_coef: 0.5
   value_coef: 0.5
-  entropy_coef: 0.0001
+  entropy_coef: 0.01
+  bc_coef: 0.50                 # Advantage-Weighted TD3+BC anchoring (0.50 offline, ~0.05 online)
+  awr_beta: 1.0
+  cql_coef: 0.05                # Mild CQL-lite OOD Q penalty (0.05 offline, 0.0 online)
   planner_macro_steps: 3        # 5 micro hops + 3 macro hops = 20 steps (1.0 s) in 8 forward hops
   planner_samples: 128
   planner_elites: 24
   planner_iterations: 3
+  rollout_planner_samples: 64   # 3x faster CPU MPPI budget during stochastic online rollouts
+  rollout_planner_elites: 16
+  rollout_planner_iterations: 2
   num_pi_trajs: 16
   temperature: 0.5
+  use_planner: true
   learning_rate: 0.0003
   gamma: 0.99
   max_grad_norm: 20.0

@@ -1,7 +1,8 @@
 """
 H-JEPA + TD-MPC2 (`hjepa_tdmpc2`):
 Combines a 2-level Hierarchical JEPA world model (micro dt=0.05s + macro dT=K*0.05s)
-with multi-timescale TD-MPC2 learning and coupled Hierarchical MPPI planning:
+with multi-timescale TD-MPC2 learning, offline conservatism (running Q-scale normalization,
+Advantage-Weighted TD3+BC anchoring, CQL-lite OOD Q penalty), and dual-budget Hierarchical MPPI:
   - Level 1 (Micro): RewardHead_lo, TerminationHead_lo, Two-Hot TwinQ_lo (+ EMA), PolicyPrior_lo
   - Level 2 (Macro): K-step chunk RewardHead_hi, TerminationHead_hi, Two-Hot TwinQ_hi (+ EMA), PolicyPrior_hi
   - Test-time HierarchicalMPPIPlanner: K micro hops + H_macro_tail macro hops (~1.0 s lookahead in 8 hops)
@@ -61,15 +62,22 @@ class HJEPATDMPC2Agent(BaseAgent):
         reward_coef: float = 1.0,
         done_coef: float = 0.5,
         value_coef: float = 0.5,
-        entropy_coef: float = 1e-4,
+        entropy_coef: float = 0.01,
+        bc_coef: float = 0.50,
+        awr_beta: float = 1.0,
+        cql_coef: float = 0.05,
         macro_horizon: int = 4,
         planner_macro_steps: int = 3,
-        planner_samples: int = 256,
-        planner_elites: int = 32,
-        planner_iterations: int = 4,
+        planner_samples: int = 128,
+        planner_elites: int = 24,
+        planner_iterations: int = 3,
+        rollout_planner_samples: int = 64,
+        rollout_planner_elites: int = 16,
+        rollout_planner_iterations: int = 2,
         num_pi_trajs: int = 16,
         temperature: float = 0.5,
         wm_pretrain_steps: int = 0,
+        use_planner: bool = True,
         robot_cfg: RobotConfig | None = None,
     ) -> None:
         super().__init__(robot_cfg=robot_cfg)
@@ -90,10 +98,20 @@ class HJEPATDMPC2Agent(BaseAgent):
         self.done_coef = float(done_coef)
         self.value_coef = float(value_coef)
         self.entropy_coef = float(entropy_coef)
+        self.bc_coef = float(bc_coef)
+        self.awr_beta = float(awr_beta)
+        self.cql_coef = float(cql_coef)
         self.macro_horizon = int(macro_horizon)
         self.horizon = self.macro_stride * self.macro_horizon
         self.wm_pretrain_steps = int(wm_pretrain_steps)
+        self.use_planner = bool(use_planner)
+        self.rollout_planner_samples = int(rollout_planner_samples)
+        self.rollout_planner_elites = int(rollout_planner_elites)
+        self.rollout_planner_iterations = int(rollout_planner_iterations)
+
         self.register_buffer("grad_step_count", torch.tensor(0, dtype=torch.long))
+        self.register_buffer("q_scale_lo", torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer("q_scale_hi", torch.tensor(1.0, dtype=torch.float32))
 
         self.wm = HJEPAWorldModel(
             obs_dim=self.obs_dim,
@@ -207,18 +225,34 @@ class HJEPATDMPC2Agent(BaseAgent):
             "done_coef": self.done_coef,
             "value_coef": self.value_coef,
             "entropy_coef": self.entropy_coef,
+            "bc_coef": self.bc_coef,
+            "awr_beta": self.awr_beta,
+            "cql_coef": self.cql_coef,
             "macro_horizon": self.macro_horizon,
             "planner_macro_steps": int(planner_macro_steps),
             "planner_samples": int(planner_samples),
             "planner_elites": int(planner_elites),
             "planner_iterations": int(planner_iterations),
+            "rollout_planner_samples": self.rollout_planner_samples,
+            "rollout_planner_elites": self.rollout_planner_elites,
+            "rollout_planner_iterations": self.rollout_planner_iterations,
             "num_pi_trajs": int(num_pi_trajs),
             "temperature": float(temperature),
             "wm_pretrain_steps": self.wm_pretrain_steps,
+            "use_planner": self.use_planner,
         }
 
     def export_metadata(self) -> dict[str, Any]:
         return dict(self._init_kwargs)
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """Backfill newer running-scale buffers when loading earlier `hjepa_tdmpc2` checkpoints."""
+        patched = dict(state_dict)
+        if "q_scale_lo" not in patched:
+            patched["q_scale_lo"] = self.q_scale_lo.detach().clone()
+        if "q_scale_hi" not in patched:
+            patched["q_scale_hi"] = self.q_scale_hi.detach().clone()
+        return super().load_state_dict(patched, strict=strict, assign=assign)
 
     def load_world_model_weights(self, wm_ckpt_path: str) -> None:
         """Initialize `self.wm` from a pretrained H-JEPA (or compatible) checkpoint."""
@@ -264,25 +298,42 @@ class HJEPATDMPC2Agent(BaseAgent):
             belief, prev_act = state
 
         z_lo, z_hi, next_belief = self.wm.step_belief(obs, prev_action_norm=prev_act, belief=belief)
-        norm_act = self.planner.plan(
-            z_lo_0=z_lo,
-            z_hi_0=z_hi,
-            predict_lo_fn=self.wm.predict_next_lo,
-            predict_hi_fn=self.wm.predict_next_hi,
-            macro_act_chunk_fn=self.wm.macro_action_encoder,
-            macro_act_const_fn=self.wm.macro_action_encoder.encode_constant,
-            reward_lo_fn=self.reward_head_lo,
-            reward_hi_fn=self.reward_head_hi,
-            value_hi_fn=self.q_net_hi.min_q,
-            value_lo_fn=self.q_net_lo.min_q,
-            policy_lo_fn=lambda zl, zh: self.policy_prior_lo.deterministic(
-                torch.cat([zl, zh], dim=-1), return_physical=False
-            ),
-            policy_hi_fn=lambda zh: self.policy_prior_hi.deterministic(zh, return_physical=False),
-            term_lo_fn=self.termination_head_lo,
-            term_hi_fn=self.termination_head_hi,
-            deterministic=deterministic,
-        )
+        if not self.use_planner:
+            z_cat = torch.cat([z_lo, z_hi], dim=-1)
+            if deterministic:
+                norm_act = self.policy_prior_lo.deterministic(z_cat, return_physical=False)
+            else:
+                norm_act, _, _, _ = self.policy_prior_lo.sample(z_cat, return_physical=False)
+        else:
+            # Lighter MPPI budget during stochastic online rollouts (~3x faster on CPU);
+            # full budget during deterministic evaluation and deployment.
+            n_samp = None if deterministic else self.rollout_planner_samples
+            n_elites = None if deterministic else self.rollout_planner_elites
+            n_iters = None if deterministic else self.rollout_planner_iterations
+            norm_act = self.planner.plan(
+                z_lo_0=z_lo,
+                z_hi_0=z_hi,
+                predict_lo_fn=self.wm.predict_next_lo,
+                predict_hi_fn=self.wm.predict_next_hi,
+                macro_act_chunk_fn=self.wm.macro_action_encoder,
+                macro_act_const_fn=self.wm.macro_action_encoder.encode_constant,
+                reward_lo_fn=self.reward_head_lo,
+                reward_hi_fn=self.reward_head_hi,
+                value_hi_fn=self.q_net_hi.min_q,
+                value_lo_fn=self.q_net_lo.min_q,
+                policy_lo_fn=lambda zl, zh: self.policy_prior_lo.deterministic(
+                    torch.cat([zl, zh], dim=-1), return_physical=False
+                ),
+                policy_hi_fn=lambda zh: self.policy_prior_hi.deterministic(
+                    zh, return_physical=False
+                ),
+                term_lo_fn=self.termination_head_lo,
+                term_hi_fn=self.termination_head_hi,
+                deterministic=deterministic,
+                num_samples_override=n_samp,
+                num_elites_override=n_elites,
+                num_iterations_override=n_iters,
+            )
         phys_act = self.scale_action(norm_act)
         return phys_act, (next_belief, norm_act)
 
@@ -321,6 +372,12 @@ class HJEPATDMPC2Agent(BaseAgent):
 
         z_lo_rollout = torch.cat([z_lo_state[:1], pred_lo[:-1]], dim=0)  # [K, B, D_lo]
         z_hi_rollout = torch.cat([z_hi_state[:1], pred_hi[:-1]], dim=0)  # [M, B, D_hi]
+
+        act_chunks_mean = (
+            act_norm_seq[:used_len]
+            .reshape(n_macro, k, bsz, self.act_dim)
+            .mean(dim=1)
+        )  # [M, B, A]
 
         lo_step_w = torch.tensor(
             [math.pow(self.wm.pred_decay_lo, t) for t in range(k)],
@@ -378,8 +435,9 @@ class HJEPATDMPC2Agent(BaseAgent):
         rew_loss = rew_lo_loss + rew_hi_loss
         done_loss = done_lo_loss + done_hi_loss
 
-        # 4. Two-Level Two-Hot TD Value Losses (optional during WM pretrain warmup)
+        # 4. Two-Level Two-Hot TD Value Losses + Optional CQL-Lite OOD Q Conservatism
         td_loss = obs_seq.new_zeros(())
+        cql_loss = obs_seq.new_zeros(())
         if rl_enabled:
             # Micro TD targets
             with torch.no_grad():
@@ -425,11 +483,38 @@ class HJEPATDMPC2Agent(BaseAgent):
             td_hi_loss = (q_hi_ce * hi_td_weights).sum() / hi_td_weights.sum().clamp_min(1.0)
             td_loss = td_lo_loss + td_hi_loss
 
+            # CQL-lite OOD conservatism: penalize only when random OOD Q exceeds in-dataset Q
+            if self.cql_coef > 0.0:
+                z_lo_det = z_lo_rollout.detach()
+                a_ood_lo = torch.empty_like(act_norm_seq[:k]).uniform_(-1.0, 1.0)
+                q1_ood_lo, q2_ood_lo = self.q_net_lo.forward(z_lo_det, a_ood_lo)
+                with torch.no_grad():
+                    q_data_lo_det = self.q_net_lo.min_q(z_lo_det, act_norm_seq[:k])
+                cql_lo_t = (
+                    F.relu(q1_ood_lo - q_data_lo_det) + F.relu(q2_ood_lo - q_data_lo_det)
+                ) / self.q_scale_lo
+                cql_lo_loss = (cql_lo_t * lo_weights).sum() / lo_weights.sum().clamp_min(1.0)
+
+                z_hi_det = z_hi_rollout.detach()
+                a_ood_hi = torch.empty(
+                    (n_macro, bsz, self.act_dim), dtype=obs_seq.dtype, device=obs_seq.device
+                ).uniform_(-1.0, 1.0)
+                with torch.no_grad():
+                    u_ood_hi = self.wm.macro_action_encoder.encode_constant(a_ood_hi)
+                    q_data_hi_det = self.q_net_hi.min_q(z_hi_det, u_seq.detach())
+                q1_ood_hi, q2_ood_hi = self.q_net_hi.forward(z_hi_det, u_ood_hi)
+                cql_hi_t = (
+                    F.relu(q1_ood_hi - q_data_hi_det) + F.relu(q2_ood_hi - q_data_hi_det)
+                ) / self.q_scale_hi
+                cql_hi_loss = (cql_hi_t * hi_chunk_weights).sum() / hi_chunk_weights.sum().clamp_min(1.0)
+                cql_loss = cql_lo_loss + cql_hi_loss
+
         wm_q_loss = (
             self.jepa_coef * jepa_loss
             + self.reward_coef * rew_loss
             + self.done_coef * done_loss
             + self.value_coef * td_loss
+            + self.cql_coef * cql_loss
         )
         ctx = {
             "z_lo_rollout": z_lo_rollout.detach(),
@@ -437,6 +522,11 @@ class HJEPATDMPC2Agent(BaseAgent):
             "z_hi_rollout": z_hi_rollout.detach(),
             "lo_weights": lo_weights,
             "hi_weights": hi_chunk_weights,
+            "act_norm_lo": act_norm_seq[:k].detach(),
+            "act_norm_hi_mean": act_chunks_mean.detach(),
+            "u_seq": u_seq.detach(),
+            "term_lo": terminateds[:k].detach(),
+            "term_hi": chunk_terms.detach(),
         }
         metrics = {
             "loss_v": float(td_loss.item() if rl_enabled else rew_loss.item()),
@@ -446,6 +536,7 @@ class HJEPATDMPC2Agent(BaseAgent):
             "sigreg_hi": float(jepa_info["sigreg_hi"].item()),
             "rew_loss": float(rew_loss.item()),
             "done_loss": float(done_loss.item()),
+            "cql_loss": float(cql_loss.item()),
             "z_lo_std": float(jepa_info["z_lo_std"].item()),
             "z_hi_std": float(jepa_info["z_hi_std"].item()),
         }
@@ -453,28 +544,78 @@ class HJEPATDMPC2Agent(BaseAgent):
 
     def _compute_policy_loss(
         self, ctx: dict[str, torch.Tensor]
-    ) -> tuple[torch.Tensor, float]:
+    ) -> tuple[torch.Tensor, float, float]:
         z_lo_pi = ctx["z_lo_rollout"]
         z_hi_ctx = ctx["z_hi_ctx_lo"]
         z_hi_pi = ctx["z_hi_rollout"]
         lo_w = ctx["lo_weights"]
         hi_w = ctx["hi_weights"]
+        act_norm_lo = ctx["act_norm_lo"]
+        act_norm_hi_mean = ctx["act_norm_hi_mean"]
+        u_seq_data = ctx["u_seq"]
+        term_lo = ctx["term_lo"]
+        term_hi = ctx["term_hi"]
 
-        # Micro policy prior maximizes Q_lo + entropy
-        pi_lo_act, _, pi_lo_ent, _ = self.policy_prior_lo.sample(
-            torch.cat([z_lo_pi, z_hi_ctx], dim=-1), return_physical=False
-        )
+        lo_w_sum = lo_w.sum().clamp_min(1.0)
+        hi_w_sum = hi_w.sum().clamp_min(1.0)
+
+        # Micro policy prior: scale-normalized Q + entropy + Advantage-Weighted TD3+BC anchoring
+        z_lo_cat = torch.cat([z_lo_pi, z_hi_ctx], dim=-1)
+        pi_lo_act, _, pi_lo_ent, _ = self.policy_prior_lo.sample(z_lo_cat, return_physical=False)
         q_lo_pi = self.q_net_lo.min_q(z_lo_pi, pi_lo_act)
-        pi_lo_loss = (-(q_lo_pi + self.entropy_coef * pi_lo_ent) * lo_w).sum() / lo_w.sum().clamp_min(1.0)
 
-        # Macro policy prior maximizes Q_hi + entropy via shared MacroActionEncoder
+        with torch.no_grad():
+            scale_lo_batch = torch.maximum(
+                q_lo_pi.abs().mean(), q_lo_pi.std(unbiased=False) * 2.0
+            ).clamp_min(1.0)
+            self.q_scale_lo.mul_(0.99).add_(scale_lo_batch, alpha=0.01)
+
+        pi_lo_rl = (-(q_lo_pi / self.q_scale_lo + self.entropy_coef * pi_lo_ent) * lo_w).sum() / lo_w_sum
+        bc_lo_loss = z_lo_pi.new_zeros(())
+        if self.bc_coef > 0.0:
+            pi_lo_mean = self.policy_prior_lo.deterministic(z_lo_cat, return_physical=False)
+            with torch.no_grad():
+                q_lo_data = self.q_net_lo.min_q(z_lo_pi, act_norm_lo)
+                adv_lo = (q_lo_data - q_lo_pi.detach()) / self.q_scale_lo
+                w_bc_lo = (
+                    torch.exp(torch.clamp(self.awr_beta * adv_lo, -3.0, 1.5)).clamp(0.05, 2.5)
+                    * (1.0 - term_lo)
+                )
+            bc_lo_loss = (
+                (pi_lo_mean - act_norm_lo).pow(2).mean(dim=-1) * w_bc_lo * lo_w
+            ).sum() / lo_w_sum
+        pi_lo_loss = pi_lo_rl + self.bc_coef * bc_lo_loss
+
+        # Macro policy prior: scale-normalized Q_hi + entropy + AWR-TD3+BC on chunk mean actions
         pi_hi_act, _, pi_hi_ent, _ = self.policy_prior_hi.sample(z_hi_pi, return_physical=False)
         u_hi_pi = self.wm.macro_action_encoder.encode_constant(pi_hi_act)
         q_hi_pi = self.q_net_hi.min_q(z_hi_pi, u_hi_pi)
-        pi_hi_loss = (-(q_hi_pi + self.entropy_coef * pi_hi_ent) * hi_w).sum() / hi_w.sum().clamp_min(1.0)
+
+        with torch.no_grad():
+            scale_hi_batch = torch.maximum(
+                q_hi_pi.abs().mean(), q_hi_pi.std(unbiased=False) * 2.0
+            ).clamp_min(1.0)
+            self.q_scale_hi.mul_(0.99).add_(scale_hi_batch, alpha=0.01)
+
+        pi_hi_rl = (-(q_hi_pi / self.q_scale_hi + self.entropy_coef * pi_hi_ent) * hi_w).sum() / hi_w_sum
+        bc_hi_loss = z_hi_pi.new_zeros(())
+        if self.bc_coef > 0.0:
+            pi_hi_mean = self.policy_prior_hi.deterministic(z_hi_pi, return_physical=False)
+            with torch.no_grad():
+                q_hi_data = self.q_net_hi.min_q(z_hi_pi, u_seq_data)
+                adv_hi = (q_hi_data - q_hi_pi.detach()) / self.q_scale_hi
+                w_bc_hi = (
+                    torch.exp(torch.clamp(self.awr_beta * adv_hi, -3.0, 1.5)).clamp(0.05, 2.5)
+                    * (1.0 - term_hi)
+                )
+            bc_hi_loss = (
+                (pi_hi_mean - act_norm_hi_mean).pow(2).mean(dim=-1) * w_bc_hi * hi_w
+            ).sum() / hi_w_sum
+        pi_hi_loss = pi_hi_rl + self.bc_coef * bc_hi_loss
 
         ent_mean = float(0.5 * (pi_lo_ent.mean().item() + pi_hi_ent.mean().item()))
-        return pi_lo_loss + pi_hi_loss, ent_mean
+        bc_mean = float((bc_lo_loss + bc_hi_loss).item())
+        return pi_lo_loss + pi_hi_loss, ent_mean, bc_mean
 
     def compute_loss(
         self, batch: dict[str, torch.Tensor], rl_enabled: bool = True
@@ -482,14 +623,18 @@ class HJEPATDMPC2Agent(BaseAgent):
         """Compute combined loss (convenient for tests/diagnostics)."""
         wm_q_loss, ctx, metrics = self._compute_wm_and_q_losses(batch, rl_enabled=rl_enabled)
         if rl_enabled:
-            pi_loss, ent_mean = self._compute_policy_loss(ctx)
+            pi_loss, ent_mean, bc_mean = self._compute_policy_loss(ctx)
             total_loss = wm_q_loss + pi_loss
             metrics["loss_pi"] = float(pi_loss.item())
             metrics["entropy"] = ent_mean
+            metrics["bc_loss"] = bc_mean
         else:
             total_loss = wm_q_loss
             metrics["loss_pi"] = float(wm_q_loss.item())
             metrics["entropy"] = float(metrics["z_lo_std"])
+            metrics["bc_loss"] = 0.0
+        metrics["q_scale_lo"] = float(self.q_scale_lo.item())
+        metrics["q_scale_hi"] = float(self.q_scale_hi.item())
         return total_loss, metrics
 
     def update_from_replay(
@@ -534,20 +679,26 @@ class HJEPATDMPC2Agent(BaseAgent):
                 for p in frozen_for_pi:
                     p.requires_grad_(False)
                 try:
-                    pi_loss, ent_mean = self._compute_policy_loss(ctx)
+                    pi_loss, ent_mean, bc_mean = self._compute_policy_loss(ctx)
                     if torch.isfinite(pi_loss):
                         pi_loss.backward()
                         metrics["loss_pi"] = float(pi_loss.item())
                         metrics["entropy"] = ent_mean
+                        metrics["bc_loss"] = bc_mean
                     else:
                         metrics["loss_pi"] = 0.0
                         metrics["entropy"] = 0.0
+                        metrics["bc_loss"] = 0.0
                 finally:
                     for p, flag in zip(frozen_for_pi, prev_flags):
                         p.requires_grad_(flag)
             else:
                 metrics["loss_pi"] = float(wm_q_loss.item())
                 metrics["entropy"] = float(metrics["z_lo_std"])
+                metrics["bc_loss"] = 0.0
+
+            metrics["q_scale_lo"] = float(self.q_scale_lo.item())
+            metrics["q_scale_hi"] = float(self.q_scale_hi.item())
 
             nn.utils.clip_grad_norm_(self.parameters(), max_grad_norm)
             optimizer.step()
@@ -603,14 +754,21 @@ def build_hjepa_tdmpc2_from_cfg(
         reward_coef=float(algo_cfg.get("reward_coef", 1.0)),
         done_coef=float(algo_cfg.get("done_coef", 0.5)),
         value_coef=float(algo_cfg.get("value_coef", 0.5)),
-        entropy_coef=float(algo_cfg.get("entropy_coef", 1e-4)),
+        entropy_coef=float(algo_cfg.get("entropy_coef", 0.01)),
+        bc_coef=float(algo_cfg.get("bc_coef", 0.50)),
+        awr_beta=float(algo_cfg.get("awr_beta", 1.0)),
+        cql_coef=float(algo_cfg.get("cql_coef", 0.05)),
         macro_horizon=macro_horizon,
         planner_macro_steps=int(algo_cfg.get("planner_macro_steps", 3)),
-        planner_samples=int(algo_cfg.get("planner_samples", 256)),
-        planner_elites=int(algo_cfg.get("planner_elites", 32)),
-        planner_iterations=int(algo_cfg.get("planner_iterations", 4)),
+        planner_samples=int(algo_cfg.get("planner_samples", 128)),
+        planner_elites=int(algo_cfg.get("planner_elites", 24)),
+        planner_iterations=int(algo_cfg.get("planner_iterations", 3)),
+        rollout_planner_samples=int(algo_cfg.get("rollout_planner_samples", 64)),
+        rollout_planner_elites=int(algo_cfg.get("rollout_planner_elites", 16)),
+        rollout_planner_iterations=int(algo_cfg.get("rollout_planner_iterations", 2)),
         num_pi_trajs=int(algo_cfg.get("num_pi_trajs", 16)),
         temperature=float(algo_cfg.get("temperature", 0.5)),
         wm_pretrain_steps=int(algo_cfg.get("wm_pretrain_steps", 0)),
+        use_planner=bool(algo_cfg.get("use_planner", True)),
         robot_cfg=robot_cfg,
     )

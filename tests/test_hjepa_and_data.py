@@ -192,10 +192,16 @@ def test_hjepa_tdmpc2_agent_lifecycle_and_eval(tmp_path):
         "batch_size": 8,
         "grad_steps_per_iter": 2,
         "wm_pretrain_steps": 2,  # 1st update = WM-only, 2nd update = full RL
+        "bc_coef": 0.50,
+        "cql_coef": 0.05,
+        "entropy_coef": 0.01,
         "planner_macro_steps": 2,
         "planner_samples": 24,
         "planner_elites": 6,
         "planner_iterations": 2,
+        "rollout_planner_samples": 16,
+        "rollout_planner_elites": 4,
+        "rollout_planner_iterations": 1,
         "num_pi_trajs": 4,
     }
     agent = build_agent("hjepa_tdmpc2", obs_dim=490, act_dim=2, algo_cfg=algo_cfg, robot_cfg=cfg).to(device)
@@ -222,12 +228,22 @@ def test_hjepa_tdmpc2_agent_lifecycle_and_eval(tmp_path):
     assert int(agent.grad_step_count.item()) == 4
     assert all(np.isfinite(v) for v in m2.values())
     assert "jepa_pred_lo" in m2 and "jepa_pred_hi" in m2
+    assert "bc_loss" in m2 and "cql_loss" in m2
+    assert float(agent.q_scale_lo.item()) >= 1.0 and float(agent.q_scale_hi.item()) >= 1.0
 
     state = agent.init_state(2, device=device)
-    phys_act, next_state = agent.act(torch.rand((2, 490), device=device), state=state, deterministic=True)
-    assert phys_act.shape == (2, 2)
-    assert (phys_act[:, 0] >= -0.401).all() and (phys_act[:, 0] <= 0.801).all()
-    assert (phys_act[:, 1] >= -0.555).all() and (phys_act[:, 1] <= 0.555).all()
+    dummy_obs = torch.rand((2, 490), device=device)
+    # Test both deterministic (eval MPPI budget) and stochastic (rollout MPPI budget)
+    phys_act, next_state = agent.act(dummy_obs, state=state, deterministic=True)
+    phys_act_roll, _ = agent.act(dummy_obs, state=state, deterministic=False)
+    # Test policy-prior-only ablation mode
+    agent.use_planner = False
+    phys_act_pi, _ = agent.act(dummy_obs, state=state, deterministic=True)
+    agent.use_planner = True
+    for a_check in (phys_act, phys_act_roll, phys_act_pi):
+        assert a_check.shape == (2, 2)
+        assert (a_check[:, 0] >= -0.401).all() and (a_check[:, 0] <= 0.801).all()
+        assert (a_check[:, 1] >= -0.555).all() and (a_check[:, 1] <= 0.555).all()
     _ = agent.reset_state_mask(next_state, np.array([True, False]))
 
     ckpt_path = save_checkpoint(

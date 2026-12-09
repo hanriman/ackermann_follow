@@ -34,8 +34,10 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         choices=[1, 2, 3, 4, 5, 6, 7],
-        help="Evaluate a single stage (1..7); omit to evaluate stages 1..4",
+        help="Evaluate a single stage (1..7); omit to evaluate stages 1..4 (or pass --all-stages for 1..7)",
     )
+    parser.add_argument("--all-stages", action="store_true", help="Evaluate all 7 curriculum stages (1..7)")
+    parser.add_argument("--no-planner", action="store_true", help="Disable MPPI planner (evaluate policy prior directly if supported)")
     parser.add_argument("--episodes", type=int, default=3, help="Number of deterministic episodes per stage")
     parser.add_argument("--render", action="store_true", help="Open MuJoCo interactive viewer")
     parser.add_argument("--realtime", action="store_true", default=True)
@@ -90,16 +92,24 @@ def main() -> None:
     args = parse_args()
     device = select_device(args.device)
     model, ckpt = load_policy(args.checkpoint, device=device)
+    if args.no_planner and hasattr(model, "use_planner"):
+        model.use_planner = False
 
     step = ckpt.get("step", "?")
     unlocked = ckpt.get("unlocked_stage", "?")
     algo = ckpt.get("algo", getattr(model, "algo_name", "gru_ppo"))
+    planner_tag = f", planner={getattr(model, 'use_planner', 'n/a')}" if hasattr(model, "use_planner") else ""
     print(
         f"Loaded checkpoint: {args.checkpoint} "
-        f"(algo={algo}, step={step}, unlocked_stage={unlocked}, device={device})"
+        f"(algo={algo}, step={step}, unlocked_stage={unlocked}{planner_tag}, device={device})"
     )
 
-    stages = (args.stage,) if args.stage is not None else (1, 2, 3, 4)
+    if args.stage is not None:
+        stages = (args.stage,)
+    elif args.all_stages:
+        stages = (1, 2, 3, 4, 5, 6, 7)
+    else:
+        stages = (1, 2, 3, 4)
     results = run_evaluation(
         model=model,
         stages=stages,

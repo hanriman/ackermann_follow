@@ -214,6 +214,9 @@ class HierarchicalMPPIPlanner:
         term_lo_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         term_hi_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         deterministic: bool = True,
+        num_samples_override: int | None = None,
+        num_elites_override: int | None = None,
+        num_iterations_override: int | None = None,
     ) -> torch.Tensor:
         """
         Plan normalized `[v, steer]` actions in `[-1, 1]` for batch `(z_lo_0, z_hi_0)`.
@@ -222,6 +225,15 @@ class HierarchicalMPPIPlanner:
         d_hi = z_hi_0.shape[-1]
         device = z_lo_0.device
         dtype = z_lo_0.dtype
+
+        n_samples = int(num_samples_override) if num_samples_override is not None else self.num_samples
+        n_elites = min(
+            int(num_elites_override) if num_elites_override is not None else self.num_elites,
+            n_samples,
+        )
+        n_iters = (
+            int(num_iterations_override) if num_iterations_override is not None else self.num_iterations
+        )
 
         mean = torch.zeros((bsz, self.plan_len, self.act_dim), dtype=dtype, device=device)
         if self._prev_mean is not None and self._prev_mean.shape == mean.shape:
@@ -236,8 +248,8 @@ class HierarchicalMPPIPlanner:
         std = torch.full((bsz, self.plan_len, self.act_dim), self.max_std, dtype=dtype, device=device)
 
         has_pi = policy_lo_fn is not None
-        n_pi = self.num_pi_trajs if has_pi else 0
-        n_gauss = self.num_samples - n_pi
+        n_pi = min(self.num_pi_trajs, n_samples) if has_pi else 0
+        n_gauss = n_samples - n_pi
 
         # Precompute policy-prior candidate trajectories once from (z_lo_0, z_hi_0)
         pi_actions = None
@@ -270,14 +282,14 @@ class HierarchicalMPPIPlanner:
             else:
                 pi_actions = pi_lo_chunk
 
-        z_lo_exp = z_lo_0.unsqueeze(1).expand(bsz, self.num_samples, d_lo).reshape(
-            bsz * self.num_samples, d_lo
+        z_lo_exp = z_lo_0.unsqueeze(1).expand(bsz, n_samples, d_lo).reshape(
+            bsz * n_samples, d_lo
         )
-        z_hi_exp = z_hi_0.unsqueeze(1).expand(bsz, self.num_samples, d_hi).reshape(
-            bsz * self.num_samples, d_hi
+        z_hi_exp = z_hi_0.unsqueeze(1).expand(bsz, n_samples, d_hi).reshape(
+            bsz * n_samples, d_hi
         )
 
-        for _ in range(self.num_iterations):
+        for _ in range(n_iters):
             noise = torch.randn(
                 (bsz, n_gauss, self.plan_len, self.act_dim), dtype=dtype, device=device
             )
@@ -289,13 +301,13 @@ class HierarchicalMPPIPlanner:
             )
 
             z_lo_cur = z_lo_exp
-            total_return = torch.zeros((bsz * self.num_samples,), dtype=dtype, device=device)
-            alive = torch.ones((bsz * self.num_samples,), dtype=dtype, device=device)
+            total_return = torch.zeros((bsz * n_samples,), dtype=dtype, device=device)
+            alive = torch.ones((bsz * n_samples,), dtype=dtype, device=device)
             discount = 1.0
 
             # 1. Micro segment: exact step-by-step rollouts
             for t in range(self.micro_horizon):
-                a_t = actions[:, :, t, :].reshape(bsz * self.num_samples, self.act_dim)
+                a_t = actions[:, :, t, :].reshape(bsz * n_samples, self.act_dim)
                 total_return = total_return + discount * alive * reward_lo_fn(z_lo_cur, a_t)
                 z_lo_cur = predict_lo_fn(z_lo_cur, a_t, z_hi_exp)
                 if term_lo_fn is not None:
@@ -305,14 +317,14 @@ class HierarchicalMPPIPlanner:
             # 2. Macro tail segment: jump K steps per hop for long-horizon lookahead
             if self.macro_tail_steps > 0:
                 micro_chunk = actions[:, :, : self.micro_horizon, :].reshape(
-                    bsz * self.num_samples, self.micro_horizon, self.act_dim
+                    bsz * n_samples, self.micro_horizon, self.act_dim
                 )
                 u0 = macro_act_chunk_fn(micro_chunk)
                 z_hi_cur = predict_hi_fn(z_hi_exp, u0)
 
                 for m in range(self.macro_tail_steps):
                     a_bar = actions[:, :, self.micro_horizon + m, :].reshape(
-                        bsz * self.num_samples, self.act_dim
+                        bsz * n_samples, self.act_dim
                     )
                     u_m = macro_act_const_fn(a_bar)
                     total_return = total_return + discount * alive * reward_hi_fn(z_hi_cur, u_m)
@@ -325,7 +337,7 @@ class HierarchicalMPPIPlanner:
                     a_end = (
                         torch.clamp(policy_hi_fn(z_hi_cur), -1.0, 1.0)
                         if policy_hi_fn is not None
-                        else actions[:, :, -1, :].reshape(bsz * self.num_samples, self.act_dim)
+                        else actions[:, :, -1, :].reshape(bsz * n_samples, self.act_dim)
                     )
                     total_return = total_return + discount * alive * value_hi_fn(
                         z_hi_cur, macro_act_const_fn(a_end)
@@ -334,17 +346,17 @@ class HierarchicalMPPIPlanner:
                 a_end = (
                     torch.clamp(policy_lo_fn(z_lo_cur, z_hi_exp), -1.0, 1.0)
                     if policy_lo_fn is not None
-                    else actions[:, :, -1, :].reshape(bsz * self.num_samples, self.act_dim)
+                    else actions[:, :, -1, :].reshape(bsz * n_samples, self.act_dim)
                 )
                 total_return = total_return + discount * alive * value_lo_fn(z_lo_cur, a_end)
 
-            scores = total_return.view(bsz, self.num_samples)
-            elite_vals, elite_idx = torch.topk(scores, k=self.num_elites, dim=1)
+            scores = total_return.view(bsz, n_samples)
+            elite_vals, elite_idx = torch.topk(scores, k=n_elites, dim=1)
             elite_actions = torch.gather(
                 actions,
                 dim=1,
                 index=elite_idx[:, :, None, None].expand(
-                    bsz, self.num_elites, self.plan_len, self.act_dim
+                    bsz, n_elites, self.plan_len, self.act_dim
                 ),
             )
 

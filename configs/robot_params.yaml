@@ -52,3 +52,6 @@ lidar_2d:
   range_max: 3.00
   samples: 360
   update_rate_hz: 15
+
+following:
+  target_distance: 1.00 # meters (desired following distance behind human target)

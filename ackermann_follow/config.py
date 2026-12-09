@@ -85,7 +85,7 @@ class RobotConfig:
     act_dim: int = 2
 
     # Following Goal Target
-    target_follow_distance: float = 0.80
+    target_follow_distance: float = 1.00
 
     def denormalize_cam(self, cam_norm: np.ndarray) -> np.ndarray:
         """Denormalize [0, 1] camera depth back to meters."""
@@ -156,6 +156,7 @@ def _load_robot_config_cached(resolved_path: str | None) -> RobotConfig:
         kinematics = data.get("kinematics", {})
         camera = data.get("camera_rgbd", {})
         lidar = data.get("lidar_2d", {})
+        following = data.get("following", {})
 
         cam_samples = int(camera.get("samples", 64))
         lidar_samples = int(lidar.get("samples", 360))
@@ -198,6 +199,7 @@ def _load_robot_config_cached(resolved_path: str | None) -> RobotConfig:
             lidar_range_max=float(lidar.get("range_max", 3.00)),
             lidar_samples=lidar_samples,
             obs_dim=2 * cam_samples + lidar_samples + 2,
+            target_follow_distance=float(following.get("target_distance", 1.00)),
         )
     return RobotConfig()
 

@@ -14,6 +14,7 @@ import torch
 import yaml
 from torch import optim
 
+from ackermann_follow.algos.gru_ppo import remap_legacy_actor_critic_state_dict
 from ackermann_follow.algos.registry import build_agent
 from ackermann_follow.buffers.rollout import RolloutBuffer
 from ackermann_follow.buffers.sequence_replay import MixedReplaySampler, SequenceReplayBuffer
@@ -213,7 +214,13 @@ def run_training(
             print(f"[+] Loading warm-start weights from: {warm_start}")
             ckpt = torch.load(warm_start, map_location=device, weights_only=False)
             sd = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
-            agent.load_state_dict(sd, strict=False)
+            if algo_name.lower() == "gru_ppo":
+                sd = remap_legacy_actor_critic_state_dict(sd)
+            incompatible = agent.load_state_dict(sd, strict=False)
+            print(
+                f"    Warm-start loaded ({len(sd)} keys | "
+                f"missing={len(incompatible.missing_keys)}, unexpected={len(incompatible.unexpected_keys)})"
+            )
 
         if warm_start_wm is not None and Path(warm_start_wm).exists() and hasattr(agent, "load_world_model_weights"):
             print(f"[+] Loading pretrained JEPA world-model weights from: {warm_start_wm}")
