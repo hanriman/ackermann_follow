@@ -1,5 +1,5 @@
-# Multi-Quality, Stage-Balanced Trajectory Collection Config for H-JEPA + TD-MPC2
-output_dir: "outputs/datasets/ackbot_7stage_mixed_280k"
+# Multi-Quality, Stage-Balanced Trajectory Collection Config for H-JEPA + TD-MPC2 (1.00 m Goal)
+output_dir: "outputs/datasets/ackbot_7stage_1m_mixed_280k"
 total_steps: 280000          # 40,000 transitions per stage x 7 stages
 stages: [1, 2, 3, 4, 5, 6, 7]
 shard_size: 70000            # 4 compact float16 shards (~70 MB each)
@@ -13,7 +13,7 @@ sources:
   - name: "expert"
     kind: "checkpoint"
     weight: 0.40
-    checkpoint: "outputs/experiments/exp_20261124_232557_vm_7stage_sensory_v4/checkpoints/best_model.pt"
+    checkpoint: "outputs/experiments/exp_20261209_152954_vm_7stage_1m_ppo_v5/checkpoints/best_model.pt"
     sensor_noise_prob: 0.50
     action_noise:
       type: "gaussian"
@@ -23,7 +23,7 @@ sources:
   - name: "noisy_expert"
     kind: "checkpoint"
     weight: 0.30
-    checkpoint: "outputs/experiments/exp_20261124_232557_vm_7stage_sensory_v4/checkpoints/best_model.pt"
+    checkpoint: "outputs/experiments/exp_20261209_152954_vm_7stage_1m_ppo_v5/checkpoints/best_model.pt"
     sensor_noise_prob: 1.00
     action_noise:
       type: "ou_burst"

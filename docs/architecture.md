@@ -1,12 +1,12 @@
-# AckBot RL Architecture & Sensor Contract
+# AckBot Architecture & Sensor Contract
 
-This document specifies the canonical sensor observation contract, the Recurrent Spatial `ActorCritic` architecture, the truncated-episode GAE formulation, and the 4-wheel Ackermann kinematics derived from `spec.txt` and `configs/robot_params.yaml`.
+This document specifies the canonical `490-D` sensor observation contract, shared `SpatialSensorEncoder`, all five registered RL & World-Model algorithms (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`), truncated-episode GAE, and 4-wheel Ackermann kinematics derived from `spec.txt` and `configs/robot_params.yaml`.
 
 ---
 
-## 1. Canonical Observation & Action Contract (`490-D` / `2-D`)
+## 1. Canonical Observation, Action & Goal Contract (`490-D` / `2-D`)
 
-Defined in `ackermann_follow/config.py` (`RobotConfig`):
+Defined in `ackermann_follow/config.py` (`RobotConfig`) and `configs/robot_params.yaml`:
 
 | Slice | Name | Dim | Physical Range | Normalized Range | Ordering / Convention |
 | :--- | :--- | :---: | :--- | :--- | :--- |
@@ -16,51 +16,72 @@ Defined in `ackermann_follow/config.py` (`RobotConfig`):
 | `[488 : 490]` | Proprioception (`v`, `steer`) | `2` | `v ∈ [-0.40, 0.80] m/s`, `δ ∈ [-0.553953, +0.553953] rad` | `[-1.0, 1.0]` | Normalized via `RobotConfig.normalize_state()` / `normalize_action()` |
 
 * **Normalization:** `norm_range = (clip(d, d_min, d_max) - d_min) / (d_max - d_min)` (`0.0` = closest hit, `1.0` = max/empty range).
-* **Control rate:** `dt = 0.05 s` (`20 Hz`).
-* **Action space (`2-D`):** Policy outputs physical `[v, steer]` (`[-0.40, 0.80] m/s`, `[-0.553953, +0.553953] rad`) scaled from `tanh(u) ∈ (-1, 1)`.
+* **Following Goal:** `target_follow_distance = 1.00 m` (configured via `following.target_distance` in `configs/robot_params.yaml`).
+* **Control Rate:** `dt = 0.05 s` (`20 Hz`).
+* **Action Space (`2-D`):** Physical `[v, steer]` (`[-0.40, 0.80] m/s`, `[-0.553953, +0.553953] rad`, rate-limited at `1.0472 rad/s`) scaled from `tanh(u) ∈ (-1, 1)`.
 
 ---
 
-## 2. Recurrent Spatial `ActorCritic` (`ackermann_follow/ppo/actor_critic.py`)
+## 2. Shared Spatial Backbone (`ackermann_follow/models/encoders.py`)
+
+Every algorithm (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`) shares `SpatialSensorEncoder`:
+
+1. **Proximity Inversion (`1.0 - range_norm`):** Converts empty max-range rays to `0.0` and close hits to `~1.0` so thin targets produce strong activations against empty space.
+2. **Thin-Target-Preserving Pooling & Target-Locked Polar Features:** A human leg (`r = 0.09 m`) at `2.0 m` subtends only `~5°` (~4 camera rays / ~5 LiDAR rays). Both 1D CNN branches concatenate `AdaptiveMaxPool1d` + `AdaptiveAvgPool1d`:
+   * **Camera:** `3`-channel CoordConv `[cam_prox, cam_mask, cam_coord]` (`64 → 32 → 16` → `MaxPool(4) + AvgPool(4)` → `256-D`) + `6` target-locked polar features (`target_soft_bearing`, `target_prox`, `target_vis`, symmetric right/center/left obstacle maxima).
+   * **LiDAR:** Circular-padded `_CircularConv1d` (`F.pad(..., mode="circular")`, MPS/CPU/CUDA safe; `360 → 120 → 40` → `MaxPool(8) + AvgPool(8)` → `512-D`) + `11` polar features (`soft_cos`, `soft_sin`, `max_prox`, 8-sector maxima).
+   * **State:** `2 → 16` MLP → fused `144 → 128-D` spatial embedding.
+3. **Device-Safe Scaling & Exact `TanhNormal` (`models/heads.py`):**
+   * `ActionScalerMixin` registers all physical action scaling constants via `register_buffer(...)`.
+   * `TanhGaussianActor` stores pre-tanh `raw_u` for drift-free PPO log-probs (`2 * (log(2) - u - softplus(-2u))`) and uses 1-sample reparameterized MC squashed entropy.
+   * `RewardHead` and `TwinQNet` support Two-Hot symlog distributional prediction (`101` bins over `[-10, 10]` in symlog space).
+
+---
+
+## 3. Registered Algorithms (`ackermann_follow/algos/registry.py`)
+
+All agents inherit from `BaseAgent` (`init_state`, `reset_state_mask`, `act`, `export_metadata`), so `engine/evaluator.py`, `scripts/eval_policy.py`, `scripts/demo_3d.py`, and `scripts/record_video.py` work identically across every algorithm.
+
+### A. Recurrent Spatial PPO (`gru_ppo`, `algos/gru_ppo.py`)
 
 ```mermaid
 flowchart LR
-    OBS["490-D Obs<br/>(64 depth + 64 target mask + 360 lidar + 2 state)"] --> CAM["Cam 3-Ch CoordConv<br/>Max+AvgPool(4) + 6 Target Polar"]
-    OBS --> LID["LiDAR Circular CoordConv<br/>Max+AvgPool(8) + 11 Polar"]
-    OBS --> ST["State MLP (2→16)"]
-    CAM --> FUSE["Fused Spatial (144→128)"]
-    LID --> FUSE
-    ST --> FUSE
-    FUSE --> GRU["GRU(128, 128)<br/>(zeroed on episode_dones)"]
-    FUSE --> CAT["Residual Skip Concat (256-D)"]
+    OBS["490-D Obs<br/>(64 depth + 64 mask + 360 lidar + 2 state)"] --> ENC["SpatialSensorEncoder<br/>(Cam CoordConv + LiDAR CircularConv + State MLP -> 128-D)"]
+    ENC --> GRU["GRU(128, 128)<br/>(zeroed on episode_dones)"]
+    ENC --> CAT["Residual Skip Concat (256-D)"]
     GRU --> CAT
-    CAT --> ACT["Actor Head → TanhNormal<br/>(exact u + MC squashed entropy)"]
-    CAT --> CRI["Critic Head → V(s)"]
+    CAT --> ACT["TanhGaussianActor<br/>(exact u + MC squashed entropy)"]
+    CAT --> CRI["ValueCritic -> V(s)"]
 ```
 
-Key design choices:
+- **Truncated-Episode GAE (`buffers/rollout.py`):** Collisions (`terminated=True`) receive zero bootstrap; time-limit completions (`truncated=True, terminated=False`) fold `gamma * V(next_obs)` into `rewards[t]`, and GAE masks both bootstrapping and eligibility traces with `1 - episode_dones[t]` (`terminated | truncated`).
+- Legacy `ActorCritic` checkpoints are remapped automatically via `remap_legacy_actor_critic_state_dict()`.
 
-1. **Proximity Inversion (`1.0 - range_norm`):** Converts empty max-range rays to `0.0` and nearby hits to `~1.0` so sparse targets produce strong activations against empty background.
-2. **Thin-Target-Preserving Pooling & Target-Locked Attention:** A human leg (`r = 0.09 m`) at `2.0 m` subtends only `~5°` (~4 camera rays / ~5 LiDAR rays). Both CNN encoders concatenate `AdaptiveMaxPool1d` + `AdaptiveAvgPool1d`:
-   * Camera (`3` input channels `[cam_prox, cam_mask, cam_coord]`, `64 → 32 → 16` → `MaxPool(4) + AvgPool(4)` → `256-D`) + `6` target-locked polar features (`target_soft_bearing`, `target_prox`, `target_vis`, symmetric `21 / 22 / 21` right/center/left obstacle maxima).
-   * LiDAR (`360 → 120 → 40` via explicit `F.pad(..., mode="circular")` `_CircularConv1d` → `MaxPool(8) + AvgPool(8)` → `512-D`, exact `5`-bin alignment with the 8 angular sectors) + `11` polar features (`soft_cos`, `soft_sin`, `max_prox`, 8-sector maxima).
-3. **MPS- & CUDA-Safe Buffers:** `v_min`, `v_max`, `steer_max`, `v_scale`, `v_bias`, and `steer_scale` are all registered via `register_buffer(...)` from `RobotConfig`, so `.to(device)` moves every scaling constant cleanly.
-4. **Exact `TanhNormal` Log-Prob & Squashed Entropy:**
-   * Rollouts store both physical `actions` and pre-tanh Gaussian samples `raw_actions` (`u`) in `RolloutBuffer` so PPO updates evaluate `log_prob(u)` directly without `atanh(clamp(...))` drift on saturated samples.
-   * Jacobian correction uses the numerically stable identity `2 * (log(2) - u - softplus(-2u))`.
-   * Policy entropy is estimated via 1-sample reparameterized Monte Carlo over the squashed distribution (`u_ent = dist.rsample()`), preventing `actor_logstd` inflation when `raw_mean` saturates near `±3.0`.
+### B. Flat JEPA World Models (`lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`)
+Built on `LeWMJEPA` (`models/world_models/lewm_jepa.py`): online `SpatialSensorEncoder` + EMA target encoder + optional GRU belief + single-step (`dt = 0.05 s`) latent residual predictor + real-valued Epps–Pulley SIGReg anti-collapse loss (no complex FFT kernels).
+- `lewm`: Self-supervised JEPA + Two-Hot `RewardHead` + `TerminationHead` + `MPPIPlanner`.
+- `lewm_rl_modelfree`: Model-free `ppo` or `sac` over JEPA latents with optional auxiliary JEPA loss or `--warm-start-wm`.
+- `lewm_tdmpc2`: Flat 5-step (`0.25 s`) TD-MPC2 over `LeWMJEPA` + `MPPIPlanner`.
 
----
+### C. 2-Level Hierarchical JEPA + TD-MPC2 (`hjepa_tdmpc2`, `models/world_models/hjepa.py`, `algos/hjepa_tdmpc2.py`)
 
-## 3. Truncated-Episode GAE (`ackermann_follow/ppo/buffer.py`)
+```mermaid
+flowchart TB
+    OBS["490-D Obs Sequence [H=20]"] --> ENC["SpatialSensorEncoder<br/>Online + EMA Target"]
+    ENC --> LO["Level 1 Micro JEPA (dt=0.05s)<br/>GRU Belief + P_lo(z_lo, a, z_hi)<br/>+ SIGReg(z_lo)"]
+    LO --> HI["Level 2 Macro JEPA (dT=0.25s, K=5)<br/>MacroActionEncoder(a_0..4)<br/>P_hi(z_hi, u_m) + SIGReg(z_hi)"]
+    LO --> HLO["Micro TD-MPC2 Heads<br/>R_lo, Done_lo, TwinQ_lo (+EMA), Pi_lo"]
+    HI --> HHI["Macro TD-MPC2 Heads<br/>R_hi(K-step), Done_hi, TwinQ_hi (+EMA), Pi_hi"]
+    HLO & HHI --> HMPPI["Dual-Budget Hierarchical MPPI<br/>5 Micro Hops + 3 Macro Hops = 1.0s Lookahead (8 Hops)"]
+```
 
-In `scripts/train_ppo.py`:
-* Collisions (`terminated=True`) receive no bootstrap (`V = 0`).
-* Time-limit completions (`truncated=True, terminated=False`) add `gamma * V(next_obs)` into `rewards_stored[t]`.
-
-In `RolloutBuffer.compute_returns_and_advantages()`:
-* Both bootstrapping to `t + 1` and the GAE eligibility recursion (`gamma * gae_lambda * next_non_terminal * last_gae_lam`) are masked with `next_non_terminal = 1.0 - self.episode_dones[t]` (`terminated | truncated`).
-* This guarantees truncated episodes neither double-bootstrap `V(s_0_next_episode)` nor leak advantages backward across episode boundaries.
+Key design mechanisms (`1.55M` trainable params total, `0.57M` WM params):
+1. **Two-Timescale Lookahead:** Plans `5` micro hops (`dt = 0.05 s`) + `3` macro hops (`dT = 0.25 s`, `K = 5`) = **`1.0 s` (`20`-step) lookahead in only `8` model hops**—matching Ackermann cornering and dead-end K-turn timescales without compounding 20-step single-step rollout drift.
+2. **Offline Conservatism & Scale Stability:**
+   - Running EMA `q_scale_lo` / `q_scale_hi` normalization keeps Q-maximization, entropy (`entropy_coef = 0.01`), and BC loss scale-invariant.
+   - **Advantage-Weighted TD3+BC (`bc_coef`, `awr_beta`):** Anchors `policy_prior_lo` and `policy_prior_hi` toward high-advantage non-colliding dataset actions (`0.50` offline → relaxed online), preventing OOD extrapolation and entropy collapse.
+   - **CQL-Lite (`cql_coef`):** Penalizes `relu(Q(z, a_rand) - Q(z, a_data).detach()) / q_scale` on random OOD actions (`0.05` offline → `0.0` online).
+3. **Dual-Budget MPPI & Ablation Mode:** Uses `64 × 2` MPPI during stochastic online rollouts (`deterministic=False`, ~3× faster on CPU), `128 × 3` MPPI during deterministic eval/deployment (`deterministic=True`), and supports `use_planner = False` (`--no-planner`) to benchmark raw Policy Prior inference (200+ Hz).
 
 ---
 
@@ -74,4 +95,4 @@ Given wheelbase $L = 0.30\text{ m}$, track width $W = 0.30\text{ m}$, and minimu
   $$\delta_{\text{outer}} = \arctan\!\left(\frac{L}{R_{\min} + W/2}\right) = \arctan\!\left(\frac{0.30}{0.635}\right) \approx 0.4414\text{ rad } (25.29^\circ)$$
 
 > [!IMPORTANT]
-> When authoring the MuJoCo `ackbot.xml` model, front-wheel steering hinge limits and chassis deck corner clearances must accommodate **$\pm 42^\circ$** (`0.74 rad`) for the inner wheel, not just `±31.74°`.
+> In `ackermann_follow/assets/ackbot.xml`, front-wheel steering hinge limits and chassis deck corner clearances accommodate **$\pm 43^\circ$** (`±0.75 rad`) for the inner wheel, not just `±31.74°`.
