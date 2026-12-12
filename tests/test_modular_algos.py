@@ -196,8 +196,8 @@ def test_curriculum_tracker_and_legacy_checkpoint_compat():
     assert tracker.unlocked_stage == 2
     assert graduated == [(1, 2)]
 
-    # Verify YAML configs load cleanly for all 4 algorithms
-    for algo in ("gru_ppo", "lewm", "lewm_rl_modelfree", "lewm_tdmpc2"):
+    # Verify YAML configs load cleanly for all registered algorithms
+    for algo in ("gru_ppo", "hjepa_gru_ppo", "lewm", "lewm_rl_modelfree", "lewm_tdmpc2", "hjepa_tdmpc2"):
         combined = load_combined_config(algo, None, "configs/curriculum.yaml")
         assert combined["algo"] == algo
         assert "curriculum" in combined and "algorithm" in combined

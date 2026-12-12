@@ -1,6 +1,6 @@
 # Ackermann Follow (MuJoCo)
 
-Clean MuJoCo-native workspace for 4-wheel Ackermann target following (`1.00 m` goal distance) with modular RL & World-Model algorithms (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`) over a `490-D` sensor input (`64` front camera depth rays + `64` RGB-D target-detection mask rays + `360` planar LiDAR rays + `2` proprioception states).
+Clean MuJoCo-native workspace for 4-wheel Ackermann target following (`1.00 m` goal distance) with modular RL & World-Model algorithms (`gru_ppo`, `hjepa_gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`) over a `490-D` sensor input (`64` front camera depth rays + `64` RGB-D target-detection mask rays + `360` planar LiDAR rays + `2` proprioception states).
 
 ## Directory Structure
 
@@ -17,7 +17,7 @@ ackermann_follow/
 │   ├── curriculum.yaml             # Shared 7-stage curriculum thresholds & replay ratio
 │   ├── data_collection.yaml        # Multi-quality 4-tier 280k 7-stage dataset collection config
 │   ├── ppo_follow.yaml             # Legacy PPO config (still supported by train_ppo.py)
-│   └── algos/                      # Per-algorithm configs (gru_ppo, lewm, lewm_rl_modelfree, lewm_tdmpc2, hjepa_tdmpc2)
+│   └── algos/                      # Per-algorithm configs (gru_ppo, hjepa_gru_ppo, lewm, lewm_rl_modelfree, lewm_tdmpc2, hjepa_tdmpc2)
 ├── ackermann_follow/
 │   ├── config.py                   # RobotConfig, CPU thread guard & select_device()
 │   ├── assets/ackbot.xml           # MuJoCo MJCF model (AckBot, human walker, 7-stage arenas)
@@ -25,14 +25,15 @@ ackermann_follow/
 │   ├── models/                     # SpatialSensorEncoder, heads, & world_models/(lewm_jepa.py, hjepa.py)
 │   ├── planners/                   # Batched MPPI & dual-budget HierarchicalMPPIPlanner
 │   ├── buffers/                    # RolloutBuffer, sharded float16 SequenceReplayBuffer & MixedReplaySampler
-│   ├── algos/                      # BaseAgent, registry, gru_ppo, lewm, lewm_rl_modelfree, lewm_tdmpc2, hjepa_tdmpc2
+│   ├── algos/                      # BaseAgent, registry, gru_ppo, hjepa_gru_ppo, lewm, lewm_rl_modelfree, lewm_tdmpc2, hjepa_tdmpc2
 │   ├── engine/                     # Shared vec_env, curriculum, runner (on/off-policy/offline/O2O), evaluator, logging
 │   └── ppo/                        # Backward-compatible ActorCritic & RolloutBuffer shims
 ├── scripts/
 │   ├── train.py                    # Unified multi-algo trainer (on-policy, offline --dataset, O2O --preload-dataset)
 │   ├── train_ppo.py                # Backward-compatible PPO trainer
 │   ├── collect_data.py             # Stage-balanced multi-quality sharded dataset collector + report
-│   ├── eval_policy.py              # Deterministic evaluator (--all-stages, --no-planner, --render)
+│   ├── eval_policy.py              # Deterministic evaluator (--all-stages, --stages, --spawn-mode, --no-planner, --render)
+│   ├── compare_runs.py             # Multi-arm curriculum graduation & Mixed/Front/Lost Markdown benchmark comparator
 │   ├── demo_3d.py                  # Interactive 3D demo show & playable WASD human-target game
 │   ├── record_video.py             # Sequential MP4 recorder (Stages 1..7)
 │   └── record_custom_scenarios.py  # Custom edge-case showcase recorder (5 scenarios)
@@ -72,6 +73,7 @@ uv run --extra dev ruff check ackermann_follow scripts tests
 
 # Train with unified multi-algorithm runner
 uv run python scripts/train.py --algo gru_ppo --exp-name m4_ppo --device auto --vec-env async --num-envs 8
+uv run python scripts/train.py --algo hjepa_gru_ppo --exp-name m4_hjepa_ppo --device auto --vec-env async --num-envs 6
 uv run python scripts/train.py --algo lewm --exp-name m4_lewm --device auto
 uv run python scripts/train.py --algo lewm_rl_modelfree --exp-name m4_lewm_ppo --device auto
 uv run python scripts/train.py --algo lewm_tdmpc2 --exp-name m4_tdmpc2 --device auto
@@ -97,10 +99,15 @@ uv run python scripts/train.py \
   --start-stage 7 --vec-env async --num-envs 6 --eval-episodes 1 \
   --exp-name hjepa_1m_o2o --device auto
 
-# Evaluate all 7 stages (full MPPI or --no-planner Policy Prior ablation)
-uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --episodes 3
+# Evaluate all 7 stages (Mixed / Front-Only / Target-Lost Recovery, or --no-planner Policy Prior ablation)
+uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --episodes 5
+uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --spawn-mode front --episodes 5
+uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --stages 1 5 6 --spawn-mode lost --episodes 5
 uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --episodes 3 --no-planner
 uv run mjpython scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --stage 7 --render
+
+# Compare multiple runs (curriculum graduation speed + Mixed / Front / Lost tables)
+uv run python scripts/compare_runs.py --runs outputs/experiments/exp_* --episodes 5
 
 # Launch 3D Demo Show (choose Auto showcase or WASD Human Game Control)
 uv run python scripts/demo_3d.py

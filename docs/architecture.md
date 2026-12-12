@@ -1,6 +1,6 @@
 # AckBot Architecture & Sensor Contract
 
-This document specifies the canonical `490-D` sensor observation contract, shared `SpatialSensorEncoder`, all five registered RL & World-Model algorithms (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`), truncated-episode GAE, and 4-wheel Ackermann kinematics derived from `spec.txt` and `configs/robot_params.yaml`.
+This document specifies the canonical `490-D` sensor observation contract, shared `SpatialSensorEncoder`, all six registered RL & World-Model algorithms (`gru_ppo`, `hjepa_gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`), truncated-episode GAE, and 4-wheel Ackermann kinematics derived from `spec.txt` and `configs/robot_params.yaml`.
 
 ---
 
@@ -24,7 +24,7 @@ Defined in `ackermann_follow/config.py` (`RobotConfig`) and `configs/robot_param
 
 ## 2. Shared Spatial Backbone (`ackermann_follow/models/encoders.py`)
 
-Every algorithm (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`) shares `SpatialSensorEncoder`:
+Every algorithm (`gru_ppo`, `hjepa_gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`) shares `SpatialSensorEncoder`:
 
 1. **Proximity Inversion (`1.0 - range_norm`):** Converts empty max-range rays to `0.0` and close hits to `~1.0` so thin targets produce strong activations against empty space.
 2. **Thin-Target-Preserving Pooling & Target-Locked Polar Features:** A human leg (`r = 0.09 m`) at `2.0 m` subtends only `~5°` (~4 camera rays / ~5 LiDAR rays). Both 1D CNN branches concatenate `AdaptiveMaxPool1d` + `AdaptiveAvgPool1d`:
@@ -57,13 +57,29 @@ flowchart LR
 - **Truncated-Episode GAE (`buffers/rollout.py`):** Collisions (`terminated=True`) receive zero bootstrap; time-limit completions (`truncated=True, terminated=False`) fold `gamma * V(next_obs)` into `rewards[t]`, and GAE masks both bootstrapping and eligibility traces with `1 - episode_dones[t]` (`terminated | truncated`).
 - Legacy `ActorCritic` checkpoints are remapped automatically via `remap_legacy_actor_critic_state_dict()`.
 
-### B. Flat JEPA World Models (`lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`)
+### B. 2-Level Hierarchical JEPA + Recurrent Spatial PPO (`hjepa_gru_ppo`, `algos/hjepa_gru_ppo.py`)
+
+```mermaid
+flowchart LR
+    OBS["490-D Obs Sequence<br/>[seq_len=64, B]"] --> ENC["HJEPAWorldModel<br/>SpatialSensorEncoder (use_recurrent_belief=False)"]
+    ENC --> ZLO["Micro Latent z_lo (128-D)<br/>5-step P_lo (0.05s) + SIGReg"]
+    ZLO --> ZHI["Macro Latent z_hi (128-D)<br/>4-macro-step P_hi (K=5, 1.0s) + SIGReg"]
+    ZLO & ZHI --> GRU["Policy GRU(256, 128)<br/>64-step (3.2s) BPTT, zeroed on episode_dones"]
+    ZLO & ZHI & GRU --> REP["Residual Hierarchical Rep<br/>[z_lo, z_hi, gru_out] (384-D)"]
+    REP --> ACT["TanhGaussianActor"]
+    REP --> CRI["ValueCritic -> V(s)"]
+```
+
+- **Exact Hidden-State Alignment:** All temporal memory resides in `self.gru` (`use_recurrent_belief=False` inside `self.wm`) so rollout hidden states stored in `RolloutBuffer` match BPTT updates exactly.
+- **Episode-Boundary-Safe Auxiliary H-JEPA Loss:** During each PPO minibatch update, samples a random `H = macro_horizon * macro_stride = 20`-step (`1.0 s`) window inside the `64`-step BPTT chunk, masks `valid_mask[t]` strictly with `(1 - episode_done[t])` so neither micro nor macro JEPA predicts across reset boundaries, adds `jepa_aux_coef * wm.compute_hjepa_loss(...)`, and updates EMA targets via `wm.update_ema()`. Supports `--warm-start-wm` from any `HJEPAWorldModel` checkpoint.
+
+### C. Flat JEPA World Models (`lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`)
 Built on `LeWMJEPA` (`models/world_models/lewm_jepa.py`): online `SpatialSensorEncoder` + EMA target encoder + optional GRU belief + single-step (`dt = 0.05 s`) latent residual predictor + real-valued Epps–Pulley SIGReg anti-collapse loss (no complex FFT kernels).
 - `lewm`: Self-supervised JEPA + Two-Hot `RewardHead` + `TerminationHead` + `MPPIPlanner`.
-- `lewm_rl_modelfree`: Model-free `ppo` or `sac` over JEPA latents with optional auxiliary JEPA loss or `--warm-start-wm`.
+- `lewm_rl_modelfree`: Model-free `ppo` or `sac` over flat 1-level JEPA latents with episode-boundary-masked auxiliary JEPA loss or `--warm-start-wm`.
 - `lewm_tdmpc2`: Flat 5-step (`0.25 s`) TD-MPC2 over `LeWMJEPA` + `MPPIPlanner`.
 
-### C. 2-Level Hierarchical JEPA + TD-MPC2 (`hjepa_tdmpc2`, `models/world_models/hjepa.py`, `algos/hjepa_tdmpc2.py`)
+### D. 2-Level Hierarchical JEPA + TD-MPC2 (`hjepa_tdmpc2`, `models/world_models/hjepa.py`, `algos/hjepa_tdmpc2.py`)
 
 ```mermaid
 flowchart TB

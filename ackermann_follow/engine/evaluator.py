@@ -32,32 +32,51 @@ def evaluate_agent(
     seed: int = 1000,
     render: bool = False,
     realtime: bool = True,
+    spawn_mode: str = "mixed",
 ) -> dict[str, Any]:
-    """Run deterministic evaluation episodes across the requested curriculum stages."""
-    all_rewards, all_lengths, all_dists = [], [], []
+    """
+    Run deterministic evaluation episodes across the requested curriculum stages.
+
+    Args:
+        spawn_mode: `"mixed"` (default env reset), `"front"` (`force_front_spawn=True`),
+            or `"lost"` (`force_lost_spawn=True` for behind-car target-lost recovery).
+    """
+    mode = str(spawn_mode).lower()
+    if mode not in ("mixed", "front", "lost"):
+        raise ValueError(f"Unsupported spawn_mode={spawn_mode!r}; choose 'mixed', 'front', or 'lost'.")
+
+    all_rewards, all_lengths, all_dists, all_dist_errs = [], [], [], []
     total_collisions = 0
     total_episodes = 0
     total_fov_steps = 0
     total_steps = 0
     stage_breakdown: dict[int, dict[str, float]] = {}
     dt = env.unwrapped.cfg.dt
+    goal_dist = float(env.unwrapped.cfg.target_follow_distance)
 
     was_training = agent.training
     agent.eval()
     try:
         for stg in stages:
-            stg_rewards, stg_lengths, stg_dists = [], [], []
+            stg_rewards, stg_lengths, stg_dists, stg_dist_errs = [], [], [], []
             stg_collisions = 0
             stg_fov_steps = 0
             stg_steps = 0
 
             for ep_idx in range(n_episodes_per_stage):
-                obs, _ = env.reset(seed=seed + stg * 100 + ep_idx, options={"stage": stg})
+                reset_opts: dict[str, Any] = {"stage": stg}
+                if mode == "front":
+                    reset_opts["force_front_spawn"] = True
+                elif mode == "lost":
+                    reset_opts["force_lost_spawn"] = True
+
+                obs, _ = env.reset(seed=seed + stg * 100 + ep_idx, options=reset_opts)
                 state = _init_agent_state(agent, device)
                 done = False
                 ep_ret = 0.0
                 ep_len = 0
                 ep_dists = []
+                ep_dist_errs = []
 
                 while not done:
                     t0 = time.perf_counter()
@@ -69,7 +88,9 @@ def evaluate_agent(
                     obs, reward, terminated, truncated, info = env.step(action)
                     ep_ret += float(reward)
                     ep_len += 1
-                    ep_dists.append(float(info.get("target_dist", 0.0)))
+                    d_now = float(info.get("target_dist", 0.0))
+                    ep_dists.append(d_now)
+                    ep_dist_errs.append(abs(d_now - goal_dist))
                     if info.get("target_in_fov", False):
                         stg_fov_steps += 1
                     stg_steps += 1
@@ -90,9 +111,11 @@ def evaluate_agent(
                 stg_rewards.append(ep_ret)
                 stg_lengths.append(ep_len)
                 stg_dists.append(float(np.mean(ep_dists)) if ep_dists else 0.0)
+                stg_dist_errs.append(float(np.mean(ep_dist_errs)) if ep_dist_errs else 0.0)
 
             mean_stg_rew = float(np.mean(stg_rewards))
             mean_stg_dst = float(np.mean(stg_dists))
+            mean_stg_err = float(np.mean(stg_dist_errs))
             col_rate = float(stg_collisions / max(1, n_episodes_per_stage))
             fov_rate = float(stg_fov_steps / max(1, stg_steps))
 
@@ -101,12 +124,14 @@ def evaluate_agent(
                 "std_reward": float(np.std(stg_rewards)),
                 "mean_length": float(np.mean(stg_lengths)),
                 "mean_dist": mean_stg_dst,
+                "mean_dist_err": mean_stg_err,
                 "collision_rate": col_rate,
                 "fov_rate": fov_rate,
             }
             all_rewards.extend(stg_rewards)
             all_lengths.extend(stg_lengths)
             all_dists.extend(stg_dists)
+            all_dist_errs.extend(stg_dist_errs)
             total_collisions += stg_collisions
             total_episodes += n_episodes_per_stage
             total_fov_steps += stg_fov_steps
@@ -120,7 +145,9 @@ def evaluate_agent(
         "std_reward": float(np.std(all_rewards)),
         "mean_length": float(np.mean(all_lengths)),
         "mean_target_dist": float(np.mean(all_dists)),
+        "mean_dist_err": float(np.mean(all_dist_errs)),
         "collision_rate": float(total_collisions / max(1, total_episodes)),
         "target_in_fov_rate": float(total_fov_steps / max(1, total_steps)),
+        "spawn_mode": mode,
         "stage_breakdown": stage_breakdown,
     }

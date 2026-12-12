@@ -22,6 +22,7 @@ import ackermann_follow.envs  # noqa: F401
 from ackermann_follow.config import select_device
 from ackermann_follow.engine.evaluator import _infer_action, _init_agent_state
 from ackermann_follow.envs.mujoco_follow_env import MuJoCoAckermannFollowEnv, _yaw_to_quat
+from scripts.demo_3d import find_default_checkpoint
 from scripts.eval_policy import load_policy
 from scripts.record_video import TopDownRenderer, _load_font
 
@@ -31,8 +32,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default="outputs/experiments/exp_20261124_143534_vm_rgbd_mask_stage5_finetune/checkpoints/best_model.pt",
-        help="Path to checkpoint (.pt)",
+        default=None,
+        help="Path to checkpoint (.pt). If omitted, auto-selects the newest checkpoint in outputs/experiments.",
     )
     parser.add_argument(
         "--output",
@@ -143,7 +144,12 @@ def main() -> None:
         raise RuntimeError("ffmpeg not found in PATH")
 
     device = select_device(args.device)
-    model, _ = load_policy(args.checkpoint, device=device)
+    ckpt_path = Path(args.checkpoint) if args.checkpoint else find_default_checkpoint()
+    if ckpt_path is None or not ckpt_path.exists():
+        raise FileNotFoundError(
+            "No checkpoint found. Train a model first or pass --checkpoint <path/to/model.pt>."
+        )
+    model, _ = load_policy(ckpt_path, device=device)
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -6,6 +6,7 @@ import torch
 
 import ackermann_follow.envs  # noqa: F401
 from ackermann_follow.algos.registry import build_agent, load_agent
+from ackermann_follow.buffers.rollout import RolloutBuffer
 from ackermann_follow.buffers.sequence_replay import MixedReplaySampler, SequenceReplayBuffer
 from ackermann_follow.config import get_robot_config
 from ackermann_follow.engine.checkpoint import save_checkpoint
@@ -14,6 +15,7 @@ from ackermann_follow.engine.runner import run_training
 from ackermann_follow.models.world_models.hjepa import HJEPAWorldModel
 from ackermann_follow.planners.mppi import HierarchicalMPPIPlanner
 from scripts.collect_data import collect_dataset
+from scripts.compare_runs import compare_runs, format_markdown_tables, parse_metrics_csv
 from scripts.train import load_combined_config
 
 
@@ -385,3 +387,160 @@ def test_collect_dataset_and_offline_to_online_runner(tmp_path, monkeypatch):
         offline_grad_steps=1,
     )
     assert (o2o_run / "checkpoints" / "latest_model.pt").exists()
+
+
+def test_hjepa_gru_ppo_lifecycle_bptt_and_eval(tmp_path):
+    device = _test_device()
+    cfg = get_robot_config()
+
+    combined = load_combined_config("hjepa_gru_ppo", None, "configs/curriculum.yaml")
+    assert combined["algo"] == "hjepa_gru_ppo"
+    assert combined["algorithm"]["total_timesteps"] == 2400000
+
+    algo_cfg = {
+        "gru_hidden_dim": 32,
+        "latent_dim_lo": 32,
+        "latent_dim_hi": 32,
+        "macro_stride": 5,
+        "macro_horizon": 2,
+        "macro_act_dim": 16,
+        "predictor_hidden": 64,
+        "seq_len": 16,
+        "n_epochs": 2,
+        "num_mini_batches": 2,
+        "jepa_aux_coef": 0.25,
+        "ema_tau": 0.95,
+        "sigreg_coef": 0.25,
+        "learning_rate": 3e-4,
+    }
+    agent = build_agent("hjepa_gru_ppo", obs_dim=490, act_dim=2, algo_cfg=algo_cfg, robot_cfg=cfg).to(device)
+    assert agent.training_mode == "on_policy"
+    assert agent.wm.use_recurrent_belief is False
+    opt = torch.optim.Adam([p for p in agent.parameters() if p.requires_grad], lr=3e-4)
+
+    state = agent.init_state(2, device=device)
+    dummy_obs = torch.rand((2, 490), dtype=torch.float32, device=device)
+    phys_act, next_state = agent.act(dummy_obs, state=state, deterministic=True)
+    assert phys_act.shape == (2, 2)
+    assert (phys_act[:, 0] >= -0.401).all() and (phys_act[:, 0] <= 0.801).all()
+    assert (phys_act[:, 1] >= -0.555).all() and (phys_act[:, 1] <= 0.555).all()
+    _ = agent.reset_state_mask(next_state, np.array([True, False]))
+
+    rb = RolloutBuffer(buffer_size=32, obs_dim=490, act_dim=2, device=device, num_envs=2, gru_hidden_dim=32)
+    hx = agent.init_state(2, device=device)
+    for t in range(32):
+        step_obs = torch.rand((2, 490), dtype=torch.float32, device=device)
+        act_t, logp_t, _, val_t, hx, raw_t = agent.get_action_and_value(
+            step_obs, hx=hx, return_hidden=True, return_raw_action=True
+        )
+        # Inject mid-chunk episode resets to verify episode-boundary JEPA masking
+        ep_done = np.array([t in (7, 19), t in (11, 27)], dtype=np.float32)
+        rb.add(
+            step_obs.cpu().numpy(),
+            act_t.detach().cpu().numpy(),
+            logp_t.detach().cpu().numpy(),
+            np.ones(2, dtype=np.float32),
+            ep_done,
+            val_t.squeeze(-1).detach().cpu().numpy(),
+            hidden=hx.squeeze(0).detach().cpu().numpy(),
+            raw_action=raw_t.detach().cpu().numpy(),
+            episode_done=ep_done,
+        )
+        hx = agent.reset_state_mask(hx, ep_done > 0.5)
+
+    last_val = agent.get_value(dummy_obs, hx=hx).squeeze(-1).detach().cpu().numpy()
+    rb.compute_returns_and_advantages(last_val)
+
+    ema_before = next(agent.wm.target_backbone.parameters()).detach().clone()
+    metrics = agent.update_on_policy(rb, opt, algo_cfg)
+    ema_after = next(agent.wm.target_backbone.parameters()).detach()
+
+    expected_keys = {
+        "loss_pi",
+        "loss_v",
+        "entropy",
+        "jepa_aux",
+        "jepa_pred_lo",
+        "jepa_pred_hi",
+        "sigreg_lo",
+        "sigreg_hi",
+        "z_lo_std",
+        "z_hi_std",
+    }
+    assert expected_keys.issubset(metrics.keys())
+    assert all(np.isfinite(v) for v in metrics.values())
+    assert not torch.allclose(ema_before, ema_after)
+
+    # Also verify boundary-masked JEPA update in flat lewm_rl_modelfree PPO arm
+    flat_cfg = {
+        "policy_type": "ppo",
+        "latent_dim": 32,
+        "gru_hidden_dim": 32,
+        "seq_len": 16,
+        "n_epochs": 1,
+        "num_mini_batches": 2,
+        "jepa_aux_coef": 0.25,
+    }
+    flat_agent = build_agent("lewm_rl_modelfree", obs_dim=490, act_dim=2, algo_cfg=flat_cfg, robot_cfg=cfg).to(device)
+    flat_opt = torch.optim.Adam([p for p in flat_agent.parameters() if p.requires_grad], lr=3e-4)
+    flat_metrics = flat_agent.update_on_policy(rb, flat_opt, flat_cfg)
+    assert all(np.isfinite(v) for v in flat_metrics.values())
+
+    ckpt_path = save_checkpoint(
+        tmp_path / "hjepa_gru_ppo.pt",
+        agent,
+        step=256,
+        unlocked_stage=2,
+        config={"algorithm": algo_cfg},
+    )
+    reloaded, meta = load_agent(ckpt_path, device=device)
+    assert meta["algo"] == "hjepa_gru_ppo"
+    reloaded.load_world_model_weights(str(ckpt_path))
+
+    env = gym.make("AckermannFollow-v0")
+    try:
+        for mode in ("front", "lost"):
+            res = evaluate_agent(
+                reloaded,
+                env,
+                n_episodes_per_stage=1,
+                stages=(1,),
+                device=device,
+                spawn_mode=mode,
+            )
+            assert res["spawn_mode"] == mode
+            assert np.isfinite(res["mean_reward"])
+            assert np.isfinite(res["mean_dist_err"]) and res["mean_dist_err"] >= 0.0
+            assert np.isfinite(res["stage_breakdown"][1]["mean_dist_err"])
+    finally:
+        env.close()
+
+
+def test_compare_runs_csv_and_markdown(tmp_path):
+    run_dir = tmp_path / "exp_mock_hjepa"
+    (run_dir / "logs").mkdir(parents=True)
+    (run_dir / "config.yaml").write_text("algo: hjepa_gru_ppo\n", encoding="utf-8")
+    (run_dir / "logs" / "metrics.csv").write_text(
+        "step,unlocked_stage,sps,eval_reward\n"
+        "3072,1,120.5,\n"
+        "73728,1,125.0,180.0\n"
+        "147456,2,130.0,320.0\n"
+        "294912,3,128.0,450.0\n",
+        encoding="utf-8",
+    )
+
+    parsed = parse_metrics_csv(run_dir / "logs" / "metrics.csv")
+    assert parsed["last_step"] == 294912
+    assert parsed["max_unlocked"] == 3
+    assert parsed["grad_steps"][2] == 147456
+    assert parsed["grad_steps"][3] == 294912
+    assert 4 not in parsed["grad_steps"]
+    assert parsed["median_sps"] > 100.0
+
+    results = compare_runs([run_dir], run_eval=False)
+    assert len(results) == 1
+    assert results[0]["algo"] == "hjepa_gru_ppo"
+    md = format_markdown_tables(results, eval_modes=())
+    assert "Curriculum Sample Efficiency" in md
+    assert "hjepa_gru_ppo" in md
+    assert "147k" in md

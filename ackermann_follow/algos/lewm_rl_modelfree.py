@@ -295,24 +295,29 @@ class LeWMModelFreeAgent(BaseAgent):
 
                 loss = pg_loss + vf_coef * v_loss - ent_coef * entropy_loss
 
-                # Auxiliary multi-step JEPA latent prediction + SIGReg over sequence chunk
+                # Auxiliary multi-step JEPA latent prediction + SIGReg over a randomly offset boundary-safe window
                 jepa_val = 0.0
                 if (not self.freeze_wm) and self.jepa_aux_coef > 0.0 and b_obs.shape[0] > 2:
                     j_horizon = min(6, b_obs.shape[0] - 1)
-                    act_norm = self.unscale_action(b_actions[:j_horizon]).clamp(-1.0, 1.0)
-                    ep_sub = b_ep_dones[:j_horizon]
+                    max_start = b_obs.shape[0] - 1 - j_horizon
+                    t0 = int(torch.randint(0, max_start + 1, (1,)).item()) if max_start > 0 else 0
+                    act_norm = self.unscale_action(b_actions[t0 : t0 + j_horizon]).clamp(-1.0, 1.0)
+                    ep_sub = b_ep_dones[t0 : t0 + j_horizon]
+                    # Strict RolloutBuffer boundary mask: if ep_sub[t] == 1, b_obs[t+1] is a new episode reset
                     valid_mask = torch.ones_like(ep_sub)
+                    valid_mask[0] = 1.0 - ep_sub[0]
                     for t in range(1, j_horizon):
-                        valid_mask[t] = valid_mask[t - 1] * (1.0 - ep_sub[t - 1])
-                    jepa_loss, _ = self.wm.compute_jepa_loss(
-                        obs_seq=b_obs[:j_horizon],
-                        next_obs_seq=b_obs[1 : j_horizon + 1],
-                        actions_norm_seq=act_norm,
-                        valid_mask=valid_mask,
-                        episode_dones=ep_sub,
-                    )
-                    loss = loss + self.jepa_aux_coef * jepa_loss
-                    jepa_val = float(jepa_loss.item())
+                        valid_mask[t] = valid_mask[t - 1] * (1.0 - ep_sub[t])
+                    if float(valid_mask.sum().item()) >= 1.0:
+                        jepa_loss, _ = self.wm.compute_jepa_loss(
+                            obs_seq=b_obs[t0 : t0 + j_horizon],
+                            next_obs_seq=b_obs[t0 + 1 : t0 + 1 + j_horizon],
+                            actions_norm_seq=act_norm,
+                            valid_mask=valid_mask,
+                            episode_dones=ep_sub,
+                        )
+                        loss = loss + self.jepa_aux_coef * jepa_loss
+                        jepa_val = float(jepa_loss.item())
 
                 if not torch.isfinite(loss):
                     continue

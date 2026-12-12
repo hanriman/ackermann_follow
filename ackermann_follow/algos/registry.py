@@ -13,6 +13,7 @@ from ackermann_follow.algos.gru_ppo import (
     build_gru_ppo_from_cfg,
     remap_legacy_actor_critic_state_dict,
 )
+from ackermann_follow.algos.hjepa_gru_ppo import HJEPAGRUPPOAgent, build_hjepa_gru_ppo_from_cfg
 from ackermann_follow.algos.hjepa_tdmpc2 import HJEPATDMPC2Agent, build_hjepa_tdmpc2_from_cfg
 from ackermann_follow.algos.lewm import LeWMAgent, build_lewm_from_cfg
 from ackermann_follow.algos.lewm_rl_modelfree import (
@@ -26,6 +27,7 @@ BuilderFn = Callable[[int, int, dict[str, Any], RobotConfig | None], BaseAgent]
 
 ALGO_REGISTRY: dict[str, BuilderFn] = {
     "gru_ppo": build_gru_ppo_from_cfg,
+    "hjepa_gru_ppo": build_hjepa_gru_ppo_from_cfg,
     "hjepa_tdmpc2": build_hjepa_tdmpc2_from_cfg,
     "lewm": build_lewm_from_cfg,
     "lewm_rl_modelfree": build_lewm_rl_modelfree_from_cfg,
@@ -34,6 +36,7 @@ ALGO_REGISTRY: dict[str, BuilderFn] = {
 
 AGENT_CLASSES: dict[str, type[BaseAgent]] = {
     "gru_ppo": GRUPPOAgent,
+    "hjepa_gru_ppo": HJEPAGRUPPOAgent,
     "hjepa_tdmpc2": HJEPATDMPC2Agent,
     "lewm": LeWMAgent,
     "lewm_rl_modelfree": LeWMModelFreeAgent,

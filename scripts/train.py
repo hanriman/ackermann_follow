@@ -4,6 +4,7 @@ Unified Multi-Algorithm Training Entrypoint for AckBot.
 
 Supports:
   - gru_ppo           : Recurrent Spatial PPO (on-policy BPTT)
+  - hjepa_gru_ppo     : Hierarchical JEPA + Recurrent Spatial GRU-PPO (on-policy BPTT)
   - lewm              : LeWorldModel (JEPA + SIGReg + MPPI planning)
   - lewm_rl_modelfree : LeWM + Model-Free RL (PPO or SAC)
   - lewm_tdmpc2       : LeWM + TD-MPC2 (JEPA dynamics + Two-Hot Q/Reward + MPPI)
@@ -11,6 +12,7 @@ Supports:
 
 Examples:
   uv run python scripts/train.py --algo gru_ppo --exp-name ppo_run
+  uv run python scripts/train.py --algo hjepa_gru_ppo --exp-name hjepa_ppo_run
   uv run python scripts/train.py --algo lewm --exp-name lewm_wm
   uv run python scripts/train.py --algo lewm_rl_modelfree --exp-name lewm_ppo
   uv run python scripts/train.py --algo lewm_tdmpc2 --exp-name tdmpc2_run

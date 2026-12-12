@@ -1,8 +1,9 @@
-# Multi-Quality, Stage-Balanced Trajectory Collection Config for H-JEPA + TD-MPC2 (1.00 m Goal)
+# Multi-Quality, Stage-Balanced Trajectory Collection Config (1.00 m Goal)
+# Update checkpoint paths after training clean 1.00 m scratch checkpoints.
 output_dir: "outputs/datasets/ackbot_7stage_1m_mixed_280k"
 total_steps: 280000          # 40,000 transitions per stage x 7 stages
 stages: [1, 2, 3, 4, 5, 6, 7]
-shard_size: 70000            # 4 compact float16 shards (~70 MB each)
+shard_size: 70000            # 4 compact float16 shards (~30 MB compressed each)
 obs_dtype: "float16"
 num_envs: 6
 vec_env: "async"
@@ -13,7 +14,7 @@ sources:
   - name: "expert"
     kind: "checkpoint"
     weight: 0.40
-    checkpoint: "outputs/experiments/exp_20261209_152954_vm_7stage_1m_ppo_v5/checkpoints/best_model.pt"
+    checkpoint: "outputs/experiments/<clean_1m_gru_ppo_run>/checkpoints/best_model.pt"
     sensor_noise_prob: 0.50
     action_noise:
       type: "gaussian"
@@ -23,7 +24,7 @@ sources:
   - name: "noisy_expert"
     kind: "checkpoint"
     weight: 0.30
-    checkpoint: "outputs/experiments/exp_20261209_152954_vm_7stage_1m_ppo_v5/checkpoints/best_model.pt"
+    checkpoint: "outputs/experiments/<clean_1m_gru_ppo_run>/checkpoints/best_model.pt"
     sensor_noise_prob: 1.00
     action_noise:
       type: "ou_burst"
@@ -38,9 +39,9 @@ sources:
     kind: "checkpoint_pool"
     weight: 0.20
     checkpoints:
-      - "outputs/experiments/exp_20261124_183719_vm_7stage_sensory_v1/checkpoints/best_model.pt"
-      - "outputs/experiments/exp_20261124_190839_vm_7stage_sensory_v2/checkpoints/best_model.pt"
-      - "outputs/experiments/exp_20261124_205245_vm_7stage_sensory_v3/checkpoints/best_model.pt"
+      - "outputs/experiments/<clean_1m_gru_ppo_run>/checkpoints/graduated_stage_1.pt"
+      - "outputs/experiments/<clean_1m_gru_ppo_run>/checkpoints/graduated_stage_3.pt"
+      - "outputs/experiments/<clean_1m_gru_ppo_run>/checkpoints/graduated_stage_5.pt"
     sensor_noise_prob: 0.50
     action_noise:
       type: "ou"
