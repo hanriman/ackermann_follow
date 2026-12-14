@@ -6,6 +6,35 @@ Reverse-chronological record (**latest at the top**) of all architectural design
 
 ## Current Best Benchmarks (`1.00 m` Follow Goal, 7 Stages × 3 Deterministic Episodes = 21 Episodes)
 
+> [!NOTE]
+> **Historical Pre-Fix Runs (Superseded):** The `2026-12-09` benchmarks below (and the `2026-12-12` `clean_1m_*_s42` 3-arm runs) were collected prior to fixing `belief_gru` zero-gradient drift, `1/128` JEPA cosine loss scaling, `num_pi_trajs` deterministic cloning, `force_front_spawn` perturbation coupling, and `seed=1000` validation overlap. Re-run controlled benchmarks on held-out `seed=5000` before citing final numbers.
+
+---
+
+## 2026-12-14 — World-Model, Planner, RL & Evaluation Methodology Audit Fixes
+
+### Bugs Found & Fixed
+1. **Zero-Gradient `belief_gru` & Latent Space Mismatch (`lewm_jepa.py`, `hjepa.py`, `lewm.py`, `lewm_tdmpc2.py`, `hjepa_tdmpc2.py`):**
+   - *Root cause:* `encode_sequence()` unrolled `belief_gru` from `h_0 = 0, prev_a = 0`, but all losses only branched from `t = 0`, leaving `weight_hh_l0` and `prev_action` weights at **exact `0.0` gradient** while `step_belief()` injected untrained recurrent drift at eval.
+   - *Fix:* Added residual `belief_fuse` skip (`z_obs + belief_fuse(...)`), zeroed `prev_a` across `episode_dones[t - 1]`, added warmed-up recurrent rollout anchors (`t_ctx = max(1, horizon // 2)` in `LeWMJEPA`, `t_ctx = k` micro + macro in `HJEPAWorldModel`), and supervised filtered belief states on reward/Q.
+2. **`128×` Under-Weighted JEPA Cosine Prediction Loss (`lewm_jepa.py`, `hjepa.py`):**
+   - *Root cause:* `(F.normalize(pred) - F.normalize(tgt)).pow(2).mean(dim=-1)` divided by `D = 128`, shrinking dynamics prediction error to `~0.015` so SIGReg dominated `~72%` of `jepa_aux`.
+   - *Fix:* Changed normalized cosine error to `.sum(dim=-1)` (`2 - 2 * cos_sim`, `O(1)`).
+3. **Q-Network Corruption & SAC Hidden-State Misalignment (`lewm_tdmpc2.py`, `lewm_rl_modelfree.py`):**
+   - Froze `q_net` parameters during `pi_loss.backward()` in `lewm_tdmpc2` and `lewm_rl_modelfree` (SAC), and aligned SAC `next_feats` with per-step post-`obs` GRU hidden states.
+4. **MPPI `num_pi_trajs` Identical Clones & Missing `reset_mask` (`mppi.py`, `lewm.py`, `lewm_tdmpc2.py`):**
+   - Sampled `1` deterministic mean + `n_pi - 1` stochastic policy-prior rollouts (`_sample_pi_step`) and added `MPPIPlanner.reset_mask()`.
+5. **`hjepa_tdmpc2` Macro-Chunk, `MacroActionEncoder` & Warm-Start Fixes (`hjepa.py`, `hjepa_tdmpc2.py`):**
+   - Removed `std_a` from `MacroActionEncoder` (eliminating `std_a == 0` OOD shortcut), masked mid-chunk truncations (`macro_td_mask`) across all macro RL/BC/CQL heads, snapshotted `q_scale_lo`/`q_scale_hi` scalars before division to prevent in-place autograd crashes, and added per-session `_session_grad_steps` so `--wm-pretrain-steps` runs on `--warm-start`.
+6. **On-Policy Collision Transition Coverage (`rollout.py`, `runner.py`, `lewm_rl_modelfree.py`, `hjepa_gru_ppo.py`):**
+   - Stored `next_obs` in `RolloutBuffer` so on-policy JEPA trains on terminal collision transitions without crossing reset boundaries.
+7. **Evaluation & Environment Methodology (`mujoco_follow_env.py`, `runner.py`, `evaluator.py`, `eval_policy.py`, `compare_runs.py`):**
+   - Switched default test seed from `1000` (validation seed) to disjoint `5000`, added `--checkpoints` and `--sensor-noise` to `compare_runs.py`/`eval_policy.py`, decoupled `force_front_spawn` from target pauses/reversals/escapes (`disable_target_perturbations`), gated close-range `in_fov` on front-camera clearance (`_last_min_front_cam >= dist - 0.15`), and persisted CLI overrides into `run_dir/config.yaml`.
+
+### Verification
+- `ruff check ackermann_follow scripts tests`: `All checks passed!`
+- `pytest` headless + 3D demo suites: `44 passed` (`39` core + `5` demo_3d).
+
 | Model / Variant | Checkpoint | Inference Mode | Composite (S1–S7) | FOV Lock | Collision Rate | S1 | S2 | S3 | S4 | S5 | S6 | S7 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`gru_ppo` (`v5`, `1.00 m`)** | `exp_20261209_152954_vm_7stage_1m_ppo_v5/checkpoints/best_model.pt` | Model-free (`~1.5M` steps total) | **`+984.92`** | **`87.7%`** | `23.8%` (5/21) | `+842.6` | `+838.4` | `+795.0` | `+935.0` | `+1370.9` | `+742.7` | `+1369.8` |

@@ -71,13 +71,13 @@ flowchart LR
 ```
 
 - **Exact Hidden-State Alignment:** All temporal memory resides in `self.gru` (`use_recurrent_belief=False` inside `self.wm`) so rollout hidden states stored in `RolloutBuffer` match BPTT updates exactly.
-- **Episode-Boundary-Safe Auxiliary H-JEPA Loss:** During each PPO minibatch update, samples a random `H = macro_horizon * macro_stride = 20`-step (`1.0 s`) window inside the `64`-step BPTT chunk, masks `valid_mask[t]` strictly with `(1 - episode_done[t])` so neither micro nor macro JEPA predicts across reset boundaries, adds `jepa_aux_coef * wm.compute_hjepa_loss(...)`, and updates EMA targets via `wm.update_ema()`. Supports `--warm-start-wm` from any `HJEPAWorldModel` checkpoint.
+- **Episode-Boundary-Safe Auxiliary H-JEPA Loss:** During each PPO minibatch update, samples a random `H = macro_horizon * macro_stride = 20`-step (`1.0 s`) window inside the `64`-step BPTT chunk, uses stored `RolloutBuffer.next_obs` so terminal collision transitions are trained while `valid_mask[t]` masks post-reset boundaries, adds `jepa_aux_coef * wm.compute_hjepa_loss(...)`, and updates EMA targets via `wm.update_ema()`. Supports `--warm-start-wm` from any `HJEPAWorldModel` checkpoint.
 
 ### C. Flat JEPA World Models (`lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`)
-Built on `LeWMJEPA` (`models/world_models/lewm_jepa.py`): online `SpatialSensorEncoder` + EMA target encoder + optional GRU belief + single-step (`dt = 0.05 s`) latent residual predictor + real-valued Epps–Pulley SIGReg anti-collapse loss (no complex FFT kernels).
+Built on `LeWMJEPA` (`models/world_models/lewm_jepa.py`): online `SpatialSensorEncoder` + EMA target encoder + optional residual GRU belief (trained via warmed-up rollout anchors) + single-step (`dt = 0.05 s`) latent residual predictor + `O(1)` cosine/MSE loss + real-valued Epps–Pulley SIGReg anti-collapse loss (no complex FFT kernels).
 - `lewm`: Self-supervised JEPA + Two-Hot `RewardHead` + `TerminationHead` + `MPPIPlanner`.
-- `lewm_rl_modelfree`: Model-free `ppo` or `sac` over flat 1-level JEPA latents with episode-boundary-masked auxiliary JEPA loss or `--warm-start-wm`.
-- `lewm_tdmpc2`: Flat 5-step (`0.25 s`) TD-MPC2 over `LeWMJEPA` + `MPPIPlanner`.
+- `lewm_rl_modelfree`: Model-free `ppo` or `sac` (with Q-frozen actor updates and aligned `next_feats` GRU states) over flat 1-level JEPA latents with episode-boundary-masked auxiliary JEPA loss or `--warm-start-wm`.
+- `lewm_tdmpc2`: Flat 5-step (`0.25 s`) TD-MPC2 over `LeWMJEPA` (Q-frozen `pi_loss`) + `MPPIPlanner`.
 
 ### D. 2-Level Hierarchical JEPA + TD-MPC2 (`hjepa_tdmpc2`, `models/world_models/hjepa.py`, `algos/hjepa_tdmpc2.py`)
 
@@ -97,7 +97,7 @@ Key design mechanisms (`1.55M` trainable params total, `0.57M` WM params):
    - Running EMA `q_scale_lo` / `q_scale_hi` normalization keeps Q-maximization, entropy (`entropy_coef = 0.01`), and BC loss scale-invariant.
    - **Advantage-Weighted TD3+BC (`bc_coef`, `awr_beta`):** Anchors `policy_prior_lo` and `policy_prior_hi` toward high-advantage non-colliding dataset actions (`0.50` offline → relaxed online), preventing OOD extrapolation and entropy collapse.
    - **CQL-Lite (`cql_coef`):** Penalizes `relu(Q(z, a_rand) - Q(z, a_data).detach()) / q_scale` on random OOD actions (`0.05` offline → `0.0` online).
-3. **Dual-Budget MPPI & Ablation Mode:** Uses `64 × 2` MPPI during stochastic online rollouts (`deterministic=False`, ~3× faster on CPU), `128 × 3` MPPI during deterministic eval/deployment (`deterministic=True`), and supports `use_planner = False` (`--no-planner`) to benchmark raw Policy Prior inference (200+ Hz).
+3. **Dual-Budget Diverse MPPI & Ablation Mode:** Uses `64 × 2` MPPI during stochastic online rollouts (`deterministic=False`, ~3× faster on CPU), `128 × 3` MPPI during deterministic eval/deployment (`deterministic=True`), seeds `num_pi_trajs` with `1` deterministic + `n_pi - 1` stochastic policy-prior rollouts, and supports `use_planner = False` (`--no-planner`) to benchmark raw Policy Prior inference (200+ Hz).
 
 ---
 

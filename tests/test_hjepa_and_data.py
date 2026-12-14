@@ -137,6 +137,11 @@ def test_hjepa_world_model_and_hierarchical_mppi():
     assert float(info["macro_jepa_mask"][1, 0].item()) == 0.0
 
     loss.backward()
+    # Verify H-JEPA belief_gru_lo weight_hh and prev_action weights receive non-zero gradients
+    g_hh = wm.belief_gru_lo.weight_hh_l0.grad
+    g_ih = wm.belief_gru_lo.weight_ih_l0.grad
+    assert g_hh is not None and float(g_hh.abs().max().item()) > 0.0
+    assert g_ih is not None and float(g_ih[:, 64:].abs().max().item()) > 0.0
     wm.update_ema()
 
     # Check MacroActionEncoder constant tiling matches manual repeat
@@ -233,6 +238,13 @@ def test_hjepa_tdmpc2_agent_lifecycle_and_eval(tmp_path):
     assert "bc_loss" in m2 and "cql_loss" in m2
     assert float(agent.q_scale_lo.item()) >= 1.0 and float(agent.q_scale_hi.item()) >= 1.0
 
+    # Verify compute_loss(batch)[0].backward() with cql_coef > 0 does not fail on in-place q_scale updates
+    full_batch = replay.sample_sequences(batch_size=8, horizon=20)
+    opt.zero_grad()
+    full_loss, _ = agent.compute_loss(full_batch, rl_enabled=True)
+    full_loss.backward()
+    assert float(agent.wm.belief_gru_lo.weight_hh_l0.grad.abs().max().item()) > 0.0
+
     state = agent.init_state(2, device=device)
     dummy_obs = torch.rand((2, 490), device=device)
     # Test both deterministic (eval MPPI budget) and stochastic (rollout MPPI budget)
@@ -257,6 +269,7 @@ def test_hjepa_tdmpc2_agent_lifecycle_and_eval(tmp_path):
     )
     reloaded, meta = load_agent(ckpt_path, device=device)
     assert meta["algo"] == "hjepa_tdmpc2"
+    assert reloaded._session_grad_steps == 0  # Per-session wm_pretrain_steps resets on reload/warm-start
     reloaded.load_world_model_weights(str(ckpt_path))
 
     env = gym.make("AckermannFollow-v0")
@@ -385,8 +398,15 @@ def test_collect_dataset_and_offline_to_online_runner(tmp_path, monkeypatch):
         preload_dataset_path=str(saved_dir),
         offline_ratio=0.5,
         offline_grad_steps=1,
+        total_steps_override=128,
+        num_envs_override=2,
     )
     assert (o2o_run / "checkpoints" / "latest_model.pt").exists()
+    import yaml
+
+    persisted = yaml.safe_load((o2o_run / "config.yaml").read_text(encoding="utf-8"))
+    assert persisted["config"]["algorithm"]["total_timesteps"] == 128
+    assert persisted["config"]["seed"] == 7
 
 
 def test_hjepa_gru_ppo_lifecycle_bptt_and_eval(tmp_path):

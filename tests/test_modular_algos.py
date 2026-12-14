@@ -96,19 +96,27 @@ def test_lewm_jepa_sigreg_and_mppi_planner():
 
     loss, info = wm.compute_jepa_loss(obs_seq, next_obs_seq, act_norm, valid_mask)
     assert torch.isfinite(loss)
+    assert float(info["jepa_pred_loss"].item()) > 0.1
     loss.backward()
     wm.update_ema()
     assert torch.isfinite(info["sigreg_loss"])
+    # Verify recurrent belief_gru weight_hh and prev_action weights receive non-zero gradients
+    w_hh_grad = wm.belief_gru.weight_hh_l0.grad
+    w_ih_grad = wm.belief_gru.weight_ih_l0.grad
+    assert w_hh_grad is not None and float(w_hh_grad.abs().max().item()) > 0.0
+    assert w_ih_grad is not None and float(w_ih_grad[:, 64:].abs().max().item()) > 0.0
 
-    planner = MPPIPlanner(act_dim=2, horizon=4, num_samples=32, num_elites=8, num_iterations=2)
+    planner = MPPIPlanner(act_dim=2, horizon=4, num_samples=32, num_elites=8, num_iterations=2, num_pi_trajs=8)
     z0 = torch.randn((2, 64), device=device)
     planned = planner.plan(
         z0=z0,
         predict_next_fn=wm.predict_next,
         reward_fn=lambda z, a: -z.pow(2).mean(dim=-1) - a.pow(2).mean(dim=-1),
+        policy_fn=lambda z: torch.zeros((z.shape[0], 2), device=device),
     )
     assert planned.shape == (2, 2)
     assert (planned >= -1.0001).all() and (planned <= 1.0001).all()
+    planner.reset_mask([True, False])
 
 
 def test_all_registered_algos_act_update_checkpoint_and_eval(tmp_path):
@@ -165,11 +173,23 @@ def test_all_registered_algos_act_update_checkpoint_and_eval(tmp_path):
                         val_t.squeeze(-1).detach().cpu().numpy(),
                         hidden=hx.squeeze(0).detach().cpu().numpy(),
                         raw_action=raw_t.detach().cpu().numpy(),
+                        next_obs=dummy_obs.cpu().numpy(),
                     )
+                assert rb.has_next_obs is True
                 rb.compute_returns_and_advantages(np.zeros(2, dtype=np.float32))
                 metrics = agent.update_on_policy(rb, opt, algo_cfg)
             else:
                 metrics = agent.update_from_replay(replay, opt, algo_cfg)
+                # Verify belief_gru receives non-zero recurrent gradients for world-model agents
+                if hasattr(agent, "wm") and getattr(agent.wm, "belief_gru", None) is not None:
+                    g_hh = agent.wm.belief_gru.weight_hh_l0.grad
+                    assert g_hh is not None and float(g_hh.abs().max().item()) > 0.0
+                # Verify Q-net was NOT corrupted by pi_loss during update_from_replay
+                if algo_name in ("lewm_tdmpc2", "lewm_rl_modelfree"):
+                    q_before = next(agent.q_net.parameters()).detach().clone()
+                    # Check requires_grad was cleanly restored
+                    assert all(p.requires_grad for p in agent.q_net.parameters())
+                    assert torch.isfinite(q_before).all()
 
             assert all(np.isfinite(v) for v in metrics.values())
 

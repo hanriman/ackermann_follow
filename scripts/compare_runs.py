@@ -77,16 +77,19 @@ def resolve_checkpoint(run_dir: Path, prefer: str = "best_model.pt") -> Path | N
 
 def compare_runs(
     run_dirs: list[Path],
-    episodes: int = 5,
+    episodes: int = 10,
     eval_modes: tuple[str, ...] = ("mixed", "front", "lost"),
     device_str: str = "cpu",
-    seed: int = 1000,
+    seed: int = 5000,
     run_eval: bool = True,
     checkpoint_name: str = "best_model.pt",
+    checkpoint_names: tuple[str, ...] | None = None,
+    sensor_noise: bool = False,
 ) -> list[dict[str, Any]]:
     device = select_device(device_str)
     records: list[dict[str, Any]] = []
     env = gym.make("AckermannFollow-v0") if run_eval else None
+    ckpt_list = checkpoint_names if checkpoint_names else (checkpoint_name,)
 
     try:
         for run_dir in run_dirs:
@@ -98,35 +101,43 @@ def compare_runs(
                     algo = str(data.get("algo", data.get("config", {}).get("algo", "unknown")))
 
             train_stats = parse_metrics_csv(run_dir / "logs" / "metrics.csv")
-            ckpt_path = resolve_checkpoint(run_dir, prefer=checkpoint_name)
-            eval_results: dict[str, Any] = {}
+            for ckpt_target in ckpt_list:
+                ckpt_path = resolve_checkpoint(run_dir, prefer=ckpt_target)
+                eval_results: dict[str, Any] = {}
 
-            if run_eval and env is not None and ckpt_path is not None:
-                agent, meta = load_agent(ckpt_path, device=device)
-                if algo == "unknown":
-                    algo = str(meta.get("algo", getattr(agent, "algo_name", "unknown")))
-                for mode in eval_modes:
-                    stages = (1, 5, 6) if mode == "lost" else (1, 2, 3, 4, 5, 6, 7)
-                    eval_results[mode] = evaluate_agent(
-                        agent=agent,
-                        env=env,
-                        n_episodes_per_stage=episodes,
-                        stages=stages,
-                        device=device,
-                        seed=seed,
-                        spawn_mode=mode,
-                    )
+                if run_eval and env is not None and ckpt_path is not None:
+                    agent, meta = load_agent(ckpt_path, device=device)
+                    if algo == "unknown":
+                        algo = str(meta.get("algo", getattr(agent, "algo_name", "unknown")))
+                    for mode in eval_modes:
+                        stages = (1, 5, 6) if mode == "lost" else (1, 2, 3, 4, 5, 6, 7)
+                        eval_results[mode] = evaluate_agent(
+                            agent=agent,
+                            env=env,
+                            n_episodes_per_stage=episodes,
+                            stages=stages,
+                            device=device,
+                            seed=seed,
+                            spawn_mode=mode,
+                            sensor_noise=sensor_noise,
+                        )
 
-            records.append(
-                {
-                    "run_name": run_dir.name,
-                    "run_dir": str(run_dir),
-                    "algo": algo,
-                    "checkpoint": str(ckpt_path) if ckpt_path else None,
-                    "train": train_stats,
-                    "eval": eval_results,
-                }
-            )
+                label = (
+                    f"{run_dir.name} ({Path(ckpt_target).stem})"
+                    if len(ckpt_list) > 1
+                    else run_dir.name
+                )
+                records.append(
+                    {
+                        "run_name": label,
+                        "run_dir": str(run_dir),
+                        "algo": algo,
+                        "checkpoint": str(ckpt_path) if ckpt_path else None,
+                        "checkpoint_name": ckpt_target,
+                        "train": train_stats,
+                        "eval": eval_results,
+                    }
+                )
     finally:
         if env is not None:
             env.close()
@@ -194,7 +205,7 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="Experiment directory paths under outputs/experiments/",
     )
-    parser.add_argument("--episodes", type=int, default=5, help="Deterministic episodes per stage")
+    parser.add_argument("--episodes", type=int, default=10, help="Deterministic episodes per stage")
     parser.add_argument(
         "--eval-modes",
         type=str,
@@ -203,9 +214,17 @@ def parse_args() -> argparse.Namespace:
         choices=["mixed", "front", "lost"],
     )
     parser.add_argument("--checkpoint-name", type=str, default="best_model.pt")
+    parser.add_argument(
+        "--checkpoints",
+        type=str,
+        nargs="+",
+        default=None,
+        help="Evaluate multiple checkpoints per run (e.g. --checkpoints best_model.pt latest_model.pt)",
+    )
+    parser.add_argument("--sensor-noise", action="store_true", default=False, help="Enable sensory noise during eval")
     parser.add_argument("--no-eval", action="store_true", help="Only parse training metrics.csv")
     parser.add_argument("--device", type=str, default="cpu", choices=["auto", "mps", "cpu", "cuda"])
-    parser.add_argument("--seed", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=5000, help="Disjoint held-out test seed (val uses 1000)")
     parser.add_argument("--json-out", type=str, default=None, help="Optional JSON summary output path")
     return parser.parse_args()
 
@@ -214,6 +233,7 @@ def main() -> None:
     args = parse_args()
     run_dirs = [Path(p) for p in args.runs]
     modes = tuple(args.eval_modes)
+    ckpt_names = tuple(args.checkpoints) if args.checkpoints else None
     records = compare_runs(
         run_dirs=run_dirs,
         episodes=args.episodes,
@@ -222,6 +242,8 @@ def main() -> None:
         seed=args.seed,
         run_eval=not args.no_eval,
         checkpoint_name=args.checkpoint_name,
+        checkpoint_names=ckpt_names,
+        sensor_noise=args.sensor_noise,
     )
     print(format_markdown_tables(records, eval_modes=modes))
     if args.json_out:

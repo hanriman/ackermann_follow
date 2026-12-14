@@ -59,11 +59,12 @@ def parse_args() -> argparse.Namespace:
         help="Disable MPPI planner (evaluate policy prior directly if supported)",
     )
     parser.add_argument("--episodes", type=int, default=3, help="Number of deterministic episodes per stage")
+    parser.add_argument("--sensor-noise", action="store_true", default=False, help="Enable sensory noise during evaluation")
     parser.add_argument("--render", action="store_true", help="Open MuJoCo interactive viewer")
     parser.add_argument("--realtime", action="store_true", default=True)
     parser.add_argument("--no-realtime", action="store_false", dest="realtime")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "mps", "cpu", "cuda"])
-    parser.add_argument("--seed", type=int, default=1000, help="Base evaluation seed")
+    parser.add_argument("--seed", type=int, default=5000, help="Base held-out evaluation seed (disjoint from val seed=1000)")
     return parser.parse_args()
 
 
@@ -77,10 +78,11 @@ def run_evaluation(
     stages: tuple[int, ...],
     n_episodes: int,
     device: torch.device,
-    seed: int = 1000,
+    seed: int = 5000,
     render: bool = False,
     realtime: bool = True,
     spawn_mode: str = "mixed",
+    sensor_noise: bool = False,
 ) -> dict[int, dict[str, float]]:
     """Run deterministic policy rollouts across the requested curriculum stages."""
     render_mode = "human" if render else None
@@ -96,6 +98,7 @@ def run_evaluation(
             render=render,
             realtime=realtime,
             spawn_mode=spawn_mode,
+            sensor_noise=sensor_noise,
         )
         results: dict[int, dict[str, float]] = metrics["stage_breakdown"]
         for stg in stages:
@@ -124,7 +127,7 @@ def main() -> None:
     print(
         f"Loaded checkpoint: {args.checkpoint} "
         f"(algo={algo}, step={step}, unlocked_stage={unlocked}{planner_tag}, "
-        f"spawn={args.spawn_mode}, device={device})"
+        f"spawn={args.spawn_mode}, sensor_noise={args.sensor_noise}, seed={args.seed}, device={device})"
     )
 
     if args.stages is not None:
@@ -145,6 +148,7 @@ def main() -> None:
         render=args.render,
         realtime=args.realtime,
         spawn_mode=args.spawn_mode,
+        sensor_noise=args.sensor_noise,
     )
 
     if len(results) > 1:

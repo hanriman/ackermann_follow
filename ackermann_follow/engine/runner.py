@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 import time
 from datetime import datetime
@@ -194,8 +195,34 @@ def run_training(
         print(f"Checkpoints Dir  : {ckpt_dir}")
         print("=" * 68)
 
+        effective_cfg = copy.deepcopy(cfg)
+        effective_cfg.setdefault("algorithm", {})
+        effective_cfg["algorithm"]["total_timesteps"] = int(total_timesteps)
+        effective_cfg["algorithm"]["num_envs"] = int(num_envs)
+        effective_cfg.setdefault("runtime", {})
+        effective_cfg["runtime"]["vec_env"] = vec_env_mode
+        effective_cfg["runtime"]["torch_threads"] = int(torch_threads)
+        effective_cfg["device"] = str(device)
+        effective_cfg["seed"] = int(seed)
+        effective_cfg.setdefault("curriculum", {})
+        effective_cfg["curriculum"]["enabled"] = curriculum_enabled
+        effective_cfg["curriculum"]["start_stage"] = int(start_stage)
+        effective_cfg["curriculum"]["sensor_noise"] = bool(sensor_noise)
+        if warm_start is not None:
+            effective_cfg["warm_start"] = warm_start
+        if warm_start_wm is not None:
+            effective_cfg["warm_start_wm"] = warm_start_wm
+        if dataset_path is not None:
+            effective_cfg["dataset_path"] = dataset_path
+        if preload_dataset_path is not None:
+            effective_cfg["preload_dataset_path"] = preload_dataset_path
+        if offline_ratio is not None:
+            effective_cfg["offline_ratio"] = float(offline_ratio)
+        if offline_grad_steps:
+            effective_cfg["offline_grad_steps"] = int(offline_grad_steps)
+
         with open(run_dir / "config.yaml", "w", encoding="utf-8") as f:
-            yaml.dump({"algo": algo_name, "config": cfg}, f)
+            yaml.dump({"algo": algo_name, "config": effective_cfg}, f)
 
         robot_cfg = get_robot_config()
         eval_env = gym.make("AckermannFollow-v0")
@@ -272,7 +299,7 @@ def run_training(
                 if global_step % eval_freq < steps_per_iter or iteration == num_iterations:
                     best_eval_reward, ef = _run_periodic_eval(
                         agent, eval_env, n_eval_episodes, curriculum, device, global_step,
-                        best_eval_reward, ckpt_dir, cfg, metrics_logger,
+                        best_eval_reward, ckpt_dir, effective_cfg, metrics_logger,
                     )
                 metrics_logger.log_row([
                     global_step, iteration, 0.0, start_stage, curriculum.unlocked_stage,
@@ -372,7 +399,7 @@ def run_training(
                         agent,
                         step=global_step,
                         unlocked_stage=unlocked,
-                        config=cfg,
+                        config=effective_cfg,
                         extra={"graduated_stage": grad_stage},
                     )
                     print(f"Saved milestone checkpoint to: {mp.name}")
@@ -424,7 +451,8 @@ def run_training(
                             rewards_stored[trunc_mask] += gamma * trunc_vals[trunc_mask]
                         rollout_buf.add(
                             obs, actions, logprobs, rewards_stored, terminateds.astype(np.float32),
-                            values, hidden=step_hx, episode_done=dones_ep.astype(np.float32), raw_action=raw_actions,
+                            values, hidden=step_hx, episode_done=dones_ep.astype(np.float32),
+                            raw_action=raw_actions, next_obs=next_obs,
                         )
                     elif replay_buf is not None:
                         replay_buf.add(
@@ -500,7 +528,7 @@ def run_training(
                 if global_step % eval_freq < steps_per_iter or iteration == num_iterations:
                     best_eval_reward, ef = _run_periodic_eval(
                         agent, eval_env, n_eval_episodes, curriculum, device, global_step,
-                        best_eval_reward, ckpt_dir, cfg, metrics_logger,
+                        best_eval_reward, ckpt_dir, effective_cfg, metrics_logger,
                     )
 
                 metrics_logger.log_row([
@@ -517,7 +545,7 @@ def run_training(
                 agent,
                 step=global_step,
                 unlocked_stage=curriculum.unlocked_stage,
-                config=cfg,
+                config=effective_cfg,
             )
         print("=" * 68)
         print(f"Training completed successfully in {time.time() - start_time:.1f}s -> {run_dir}")

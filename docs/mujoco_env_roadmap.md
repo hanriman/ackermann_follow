@@ -18,7 +18,7 @@ This document captures the implemented interface contract and physical modeling 
   * `env.unwrapped.stage -> int`: active curriculum stage for the current episode (`env.get_attr("stage")` in `SyncVectorEnv` / `AsyncVectorEnv`).
   * `env.unwrapped.set_unlocked_stage(unlocked_stage: int) -> None`: called via `env.call("set_unlocked_stage", ...)` upon curriculum graduation or stage-locked dataset collection.
   * `env.unwrapped.set_sensor_noise(enabled: bool) -> None`: called via `env.call("set_sensor_noise", ...)` to toggle sensory/friction randomization across dataset collection blocks without respawning MuJoCo workers.
-  * `env.reset(seed=..., options={"stage": stg, ...})`: supports deterministic stage selection plus optional `force_front_spawn` / `force_lost_spawn`.
+  * `env.reset(seed=..., options={"stage": stg, ...})`: supports deterministic stage selection plus optional `force_front_spawn` (visibility only), `force_lost_spawn`, and `disable_target_perturbations`.
 * **Observation & Action Spaces:**
   * `observation_space`: `Box(low=-1.0, high=1.0, shape=(490,), dtype=np.float32)` (`[0, 1]` for `[0:488]` camera depth + RGB target mask + 2D LiDAR, `[-1, 1]` for `[488:490]` proprioception `[v_norm, steer_norm]`).
   * `action_space`: `Box(low=[v_min, -max_steering_angle], high=[v_max, max_steering_angle], shape=(2,), dtype=np.float32)`.

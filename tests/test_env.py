@@ -154,7 +154,7 @@ def test_human_overstep_does_not_terminate_and_stage2_fov_spawn():
         assert max(dists) - min(dists) > 1.0
 
         # 2. Stage 2 (straight corridor) has 450-step horizon, clears walls, and never turns around
-        env.reset(seed=250, options={"stage": 2, "force_front_spawn": True})
+        env.reset(seed=250, options={"stage": 2, "force_front_spawn": True, "disable_target_perturbations": True})
         assert base.max_steps == 450
         assert base._allow_reversals is False
         prev_tx = base.target.x
@@ -292,7 +292,8 @@ def test_stage5_dead_end_road_walk_past_and_cap_collision():
     env = gym.make("AckermannFollow-v0")
     try:
         base = env.unwrapped
-        obs, info = env.reset(seed=501, options={"stage": 5, "force_front_spawn": True})
+        # Stage 5: human walks down dead end (> 3.5 m), turns 180 deg, and returns past car (< 0.0 m) cleanly
+        obs, info = env.reset(seed=501, options={"stage": 5, "force_front_spawn": True, "disable_target_perturbations": True})
         assert info["stage"] == 5
         assert base.max_steps == 750
         assert obs.shape == (490,)
@@ -336,7 +337,7 @@ def test_stage6_middle_dead_end_and_stage7_lturn_deadend():
         base = env.unwrapped
 
         # Stage 6: dead-end middle walk shares dead-end road and completes 180 return
-        obs6, info6 = env.reset(seed=601, options={"stage": 6, "force_front_spawn": True})
+        obs6, info6 = env.reset(seed=601, options={"stage": 6, "force_front_spawn": True, "disable_target_perturbations": True})
         assert info6["stage"] == 6
         assert base.max_steps == 750
         assert obs6.shape == (490,)
@@ -353,7 +354,7 @@ def test_stage6_middle_dead_end_and_stage7_lturn_deadend():
         assert min_x6 < 0.0
 
         # Stage 7: Open -> L-Turn -> Dead-End Wing -> 180 back cleanly at nominal speed
-        obs7, info7 = env.reset(seed=701, options={"stage": 7, "force_front_spawn": True})
+        obs7, info7 = env.reset(seed=701, options={"stage": 7, "force_front_spawn": True, "disable_target_perturbations": True})
         assert info7["stage"] == 7
         assert base.max_steps == 950
         assert obs7.shape == (490,)
@@ -425,6 +426,29 @@ def test_force_lost_spawn_anti_freeze_clearance_and_sensor_noise():
         obs_noisy, _ = env_noisy.reset(seed=808, options={"stage": 3, "force_front_spawn": True})
         assert env_noisy.observation_space.contains(obs_noisy)
         assert not np.allclose(obs_clean, obs_noisy)
+
+        # force_front_spawn preserves target perturbations unless disable_target_perturbations is set
+        env.reset(seed=901, options={"stage": 3, "force_front_spawn": True})
+        assert env.unwrapped._allow_pauses is True
+        assert env.unwrapped._allow_reversals is True
+        env.reset(
+            seed=901,
+            options={"stage": 3, "force_front_spawn": True, "disable_target_perturbations": True},
+        )
+        assert env.unwrapped._allow_pauses is False
+        assert env.unwrapped._allow_reversals is False
+
+        # Wall between robot and target at dist=0.80 m must NOT trigger wall-penetrating in_fov=True
+        base = env.unwrapped
+        env.reset(seed=902, options={"stage": 3, "force_front_spawn": True})
+        base.data.qpos[base._robot_free_qpos : base._robot_free_qpos + 3] = [2.20, -0.50, 0.0]
+        base.data.qpos[base._robot_free_qpos + 3 : base._robot_free_qpos + 7] = [1.0, 0.0, 0.0, 0.0]
+        base.target.x = 3.10  # Directly behind s3_lwall_a (at x=2.80, dist=0.90 m)
+        base.target.y = -0.50
+        base._sync_human_mocap()
+        mujoco.mj_forward(base.model, base.data)
+        _, _, _, _, step_info_occ = env.step(np.array([0.0, 0.0], dtype=np.float32))
+        assert step_info_occ["target_in_fov"] is False
     finally:
         env.close()
         env_noisy.close()

@@ -179,7 +179,7 @@ class LeWMJEPA(nn.Module):
         if episode_done is not None:
             mask = (1.0 - episode_done).view(1, bsz, 1)
             next_belief = next_belief * mask
-        z_state = self.belief_fuse(torch.cat([z_obs, gru_out.squeeze(0)], dim=-1))
+        z_state = z_obs + self.belief_fuse(torch.cat([z_obs, gru_out.squeeze(0)], dim=-1))
         return z_state, next_belief
 
     def encode_sequence(
@@ -201,10 +201,15 @@ class LeWMJEPA(nn.Module):
         states = []
         zero_act = torch.zeros((bsz, self.act_dim), dtype=obs_seq.dtype, device=obs_seq.device)
         for t in range(horizon):
-            prev_a = zero_act if t == 0 else actions_norm_seq[t - 1]
+            if t == 0:
+                prev_a = zero_act
+            elif episode_dones is not None:
+                prev_a = actions_norm_seq[t - 1] * (1.0 - episode_dones[t - 1]).unsqueeze(-1)
+            else:
+                prev_a = actions_norm_seq[t - 1]
             gru_in = torch.cat([z_obs_seq[t], prev_a], dim=-1).unsqueeze(0)
             gru_out, cur_belief = self.belief_gru(gru_in, cur_belief)
-            z_t = self.belief_fuse(torch.cat([z_obs_seq[t], gru_out.squeeze(0)], dim=-1))
+            z_t = z_obs_seq[t] + self.belief_fuse(torch.cat([z_obs_seq[t], gru_out.squeeze(0)], dim=-1))
             states.append(z_t)
             if episode_dones is not None:
                 cur_belief = cur_belief * (1.0 - episode_dones[t]).view(1, bsz, 1)
@@ -261,12 +266,7 @@ class LeWMJEPA(nn.Module):
         pred_latents = self.rollout_predictions(z_state_seq[0], actions_norm_seq)  # [H, B, D]
 
         with torch.no_grad():
-            tgt_obs_latents = self.encode_target(next_obs_seq)  # [H, B, D]
-            if self.use_recurrent_belief and self.belief_gru is not None and self.belief_fuse is not None:
-                # Target state aligns with target observation representation projected cleanly
-                tgt_latents = tgt_obs_latents
-            else:
-                tgt_latents = tgt_obs_latents
+            tgt_latents = self.encode_target(next_obs_seq)  # [H, B, D]
 
         # Temporal discount weights across rollout horizon
         step_weights = torch.tensor(
@@ -276,13 +276,26 @@ class LeWMJEPA(nn.Module):
         ).unsqueeze(-1)  # [H, 1]
         weights = valid_mask * step_weights
 
-        # Normalized cosine + MSE prediction error in latent space
+        # Normalized cosine (2 - 2*cos_sim, O(1)) + MSE prediction error in latent space
         pred_norm = F.normalize(pred_latents, dim=-1)
         tgt_norm = F.normalize(tgt_latents, dim=-1)
-        step_err = (pred_norm - tgt_norm).pow(2).mean(dim=-1) + 0.1 * F.mse_loss(
+        step_err = (pred_norm - tgt_norm).pow(2).sum(dim=-1) + 0.1 * F.mse_loss(
             pred_latents, tgt_latents, reduction="none"
         ).mean(dim=-1)
         pred_loss = (step_err * weights).sum() / weights.sum().clamp_min(1.0)
+
+        # Warmed-up recurrent belief anchor so belief_gru.weight_hh and prev_action weights train
+        t_ctx = max(1, horizon // 2)
+        if self.use_recurrent_belief and self.belief_gru is not None and horizon >= 2:
+            pred_warm = self.rollout_predictions(z_state_seq[t_ctx], actions_norm_seq[t_ctx:])
+            warm_len = pred_warm.shape[0]
+            warm_w = valid_mask[t_ctx:] * step_weights[:warm_len]
+            if float(warm_w.sum().item()) > 0.5:
+                warm_err = (F.normalize(pred_warm, dim=-1) - tgt_norm[t_ctx:]).pow(2).sum(
+                    dim=-1
+                ) + 0.1 * F.mse_loss(pred_warm, tgt_latents[t_ctx:], reduction="none").mean(dim=-1)
+                warm_loss = (warm_err * warm_w).sum() / warm_w.sum().clamp_min(1.0)
+                pred_loss = 0.5 * (pred_loss + warm_loss)
 
         # SIGReg applied to online observation latents to enforce isotropic Gaussian distribution
         z_valid = z_obs_seq[valid_mask > 0.5]

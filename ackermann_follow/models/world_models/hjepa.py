@@ -36,7 +36,7 @@ class MacroActionEncoder(nn.Module):
         self.act_dim = int(act_dim)
         self.macro_stride = int(macro_stride)
         self.out_dim = int(out_dim)
-        in_dim = (self.macro_stride + 2) * self.act_dim
+        in_dim = (self.macro_stride + 1) * self.act_dim
         self.net = nn.Sequential(
             layer_init(nn.Linear(in_dim, 64)),
             nn.LayerNorm(64),
@@ -58,8 +58,7 @@ class MacroActionEncoder(nn.Module):
             raise ValueError(f"Expected macro chunk length {self.macro_stride}, got {k}.")
         flat = action_chunk.reshape(*orig_prefix, k * a_dim)
         mean_a = action_chunk.mean(dim=-2)
-        std_a = action_chunk.std(dim=-2, unbiased=False)
-        feats = torch.cat([flat, mean_a, std_a], dim=-1)
+        feats = torch.cat([flat, mean_a], dim=-1)
         return self.net(feats)
 
     def encode_constant(self, macro_action: torch.Tensor) -> torch.Tensor:
@@ -238,7 +237,7 @@ class HJEPAWorldModel(nn.Module):
         if episode_done is not None:
             mask = (1.0 - episode_done).view(1, bsz, 1)
             next_belief = next_belief * mask
-        z_lo = self.belief_fuse_lo(torch.cat([z_obs, gru_out.squeeze(0)], dim=-1))
+        z_lo = z_obs + self.belief_fuse_lo(torch.cat([z_obs, gru_out.squeeze(0)], dim=-1))
         z_hi = self.encode_hi_from_lo(z_lo)
         return z_lo, z_hi, next_belief
 
@@ -262,10 +261,15 @@ class HJEPAWorldModel(nn.Module):
         states_lo = []
         zero_act = torch.zeros((bsz, self.act_dim), dtype=obs_seq.dtype, device=obs_seq.device)
         for t in range(horizon):
-            prev_a = zero_act if t == 0 else actions_norm_seq[t - 1]
+            if t == 0:
+                prev_a = zero_act
+            elif episode_dones is not None:
+                prev_a = actions_norm_seq[t - 1] * (1.0 - episode_dones[t - 1]).unsqueeze(-1)
+            else:
+                prev_a = actions_norm_seq[t - 1]
             gru_in = torch.cat([z_lo_obs[t], prev_a], dim=-1).unsqueeze(0)
             gru_out, cur_belief = self.belief_gru_lo(gru_in, cur_belief)
-            z_lo_t = self.belief_fuse_lo(torch.cat([z_lo_obs[t], gru_out.squeeze(0)], dim=-1))
+            z_lo_t = z_lo_obs[t] + self.belief_fuse_lo(torch.cat([z_lo_obs[t], gru_out.squeeze(0)], dim=-1))
             states_lo.append(z_lo_t)
             if episode_dones is not None:
                 cur_belief = cur_belief * (1.0 - episode_dones[t]).view(1, bsz, 1)
@@ -362,10 +366,28 @@ class HJEPAWorldModel(nn.Module):
             device=obs_seq.device,
         ).unsqueeze(-1)
         lo_weights = valid_mask[:k] * lo_step_w
-        lo_err = (F.normalize(pred_lo, dim=-1) - F.normalize(tgt_lo, dim=-1)).pow(2).mean(
+        lo_err = (F.normalize(pred_lo, dim=-1) - F.normalize(tgt_lo, dim=-1)).pow(2).sum(
             dim=-1
         ) + 0.1 * F.mse_loss(pred_lo, tgt_lo, reduction="none").mean(dim=-1)
         pred_loss_lo = (lo_err * lo_weights).sum() / lo_weights.sum().clamp_min(1.0)
+
+        # Warmed-up micro belief anchor (t_ctx = K) so belief_gru_lo trains on multi-step dynamics
+        pred_lo_warm = None
+        if self.use_recurrent_belief and self.belief_gru_lo is not None and n_macro >= 2:
+            pred_lo_warm = self.rollout_lo(
+                z_lo_state[k], actions_norm_seq[k : 2 * k], z_hi_ctx=z_hi_state[k].detach()
+            )
+            with torch.no_grad():
+                tgt_lo_warm = self.encode_target_lo(next_obs_seq[k : 2 * k])
+            lo_warm_w = valid_mask[k : 2 * k] * lo_step_w
+            if float(lo_warm_w.sum().item()) > 0.5:
+                lo_warm_err = (
+                    F.normalize(pred_lo_warm, dim=-1) - F.normalize(tgt_lo_warm, dim=-1)
+                ).pow(2).sum(dim=-1) + 0.1 * F.mse_loss(
+                    pred_lo_warm, tgt_lo_warm, reduction="none"
+                ).mean(dim=-1)
+                warm_loss_lo = (lo_warm_err * lo_warm_w).sum() / lo_warm_w.sum().clamp_min(1.0)
+                pred_loss_lo = 0.5 * (pred_loss_lo + warm_loss_lo)
 
         # --- Level 2: Macro open-loop rollout over n_macro chunks (each jumping K steps) ---
         used_len = n_macro * k
@@ -375,7 +397,14 @@ class HJEPAWorldModel(nn.Module):
             .permute(0, 2, 1, 3)
             .contiguous()
         )  # [M, B, K, A]
-        u_seq = self.macro_action_encoder(act_chunks)  # [M, B, D_u]
+        # Mask any post-reset actions inside terminated/truncated chunks so next-episode actions never leak
+        valid_chunks = (
+            valid_mask[:used_len]
+            .reshape(n_macro, k, bsz)
+            .permute(0, 2, 1)
+            .unsqueeze(-1)
+        )  # [M, B, K, 1]
+        u_seq = self.macro_action_encoder(act_chunks * valid_chunks)  # [M, B, D_u]
         pred_hi = self.rollout_hi(z_hi_state[0], u_seq)  # [M, B, D_hi]
 
         macro_end_idx = [(m + 1) * k - 1 for m in range(n_macro)]
@@ -392,10 +421,22 @@ class HJEPAWorldModel(nn.Module):
             device=obs_seq.device,
         ).unsqueeze(-1)
         hi_weights = macro_jepa_mask * hi_step_w
-        hi_err = (F.normalize(pred_hi, dim=-1) - F.normalize(tgt_hi, dim=-1)).pow(2).mean(
+        hi_err = (F.normalize(pred_hi, dim=-1) - F.normalize(tgt_hi, dim=-1)).pow(2).sum(
             dim=-1
         ) + 0.1 * F.mse_loss(pred_hi, tgt_hi, reduction="none").mean(dim=-1)
         pred_loss_hi = (hi_err * hi_weights).sum() / hi_weights.sum().clamp_min(1.0)
+
+        if self.use_recurrent_belief and self.belief_gru_lo is not None and n_macro >= 2:
+            pred_hi_warm = self.rollout_hi(z_hi_state[k], u_seq[1:])
+            hi_warm_w = macro_jepa_mask[1:] * hi_step_w[:-1]
+            if float(hi_warm_w.sum().item()) > 0.5:
+                hi_warm_err = (
+                    F.normalize(pred_hi_warm, dim=-1) - F.normalize(tgt_hi[1:], dim=-1)
+                ).pow(2).sum(dim=-1) + 0.1 * F.mse_loss(
+                    pred_hi_warm, tgt_hi[1:], reduction="none"
+                ).mean(dim=-1)
+                warm_loss_hi = (hi_warm_err * hi_warm_w).sum() / hi_warm_w.sum().clamp_min(1.0)
+                pred_loss_hi = 0.5 * (pred_loss_hi + warm_loss_hi)
 
         # --- Dual-level SIGReg collapse prevention ---
         valid_flat = valid_mask > 0.5
@@ -421,6 +462,7 @@ class HJEPAWorldModel(nn.Module):
             "z_lo_state_seq": z_lo_state,
             "z_hi_state_seq": z_hi_state,
             "pred_lo": pred_lo,
+            "pred_lo_warm": pred_lo_warm,
             "pred_hi": pred_hi,
             "u_seq": u_seq,
             "macro_jepa_mask": macro_jepa_mask,

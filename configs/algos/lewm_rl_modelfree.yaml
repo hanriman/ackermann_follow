@@ -2,8 +2,8 @@
 algo: "lewm_rl_modelfree"
 algorithm:
   policy_type: "ppo"
-  total_timesteps: 1200000
-  num_envs: 8
+  total_timesteps: 2400000
+  num_envs: 6
   n_steps: 512
   seq_len: 64
   num_mini_batches: 8
@@ -14,7 +14,7 @@ algorithm:
   jepa_aux_coef: 0.25
   ema_tau: 0.99
   sigreg_coef: 0.25
-  use_recurrent_belief: true
+  use_recurrent_belief: false
   learning_rate: 0.0003
   gamma: 0.99
   gae_lambda: 0.95
@@ -34,7 +34,7 @@ algorithm:
   init_alpha: 0.2
 
 evaluation:
-  eval_freq: 36864
+  eval_freq: 73728
   n_eval_episodes: 3
   save_best_only: false
 

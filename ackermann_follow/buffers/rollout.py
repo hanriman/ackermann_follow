@@ -33,6 +33,10 @@ class RolloutBuffer:
         self.obs = torch.zeros(
             (*shape_prefix, self.obs_dim), dtype=torch.float32, device=self.device
         )
+        self.next_obs = torch.zeros(
+            (*shape_prefix, self.obs_dim), dtype=torch.float32, device=self.device
+        )
+        self.has_next_obs = False
         self.actions = torch.zeros(
             (*shape_prefix, self.act_dim), dtype=torch.float32, device=self.device
         )
@@ -68,8 +72,14 @@ class RolloutBuffer:
         hidden=None,
         episode_done=None,
         raw_action=None,
+        next_obs=None,
     ):
         self.obs[self.pos] = torch.as_tensor(obs, dtype=torch.float32, device=self.device)
+        if next_obs is not None:
+            self.next_obs[self.pos] = torch.as_tensor(
+                next_obs, dtype=torch.float32, device=self.device
+            )
+            self.has_next_obs = True
         self.actions[self.pos] = torch.as_tensor(action, dtype=torch.float32, device=self.device)
         if raw_action is not None:
             self.raw_actions[self.pos] = torch.as_tensor(
@@ -164,7 +174,13 @@ class RolloutBuffer:
             )
             start_idx += batch_size
 
-    def get_recurrent_batches(self, num_mini_batches, seq_len=32, include_raw_actions=False):
+    def get_recurrent_batches(
+        self,
+        num_mini_batches,
+        seq_len=32,
+        include_raw_actions=False,
+        include_next_obs=False,
+    ):
         """
         Slice each environment trajectory into contiguous chunks of length `seq_len`,
         shuffle chunks, and yield sequence mini-batches shaped (seq_len, mb_chunks, ...).
@@ -177,10 +193,15 @@ class RolloutBuffer:
             raise ValueError(
                 "include_raw_actions=True requested, but no raw_action values were stored."
             )
+        if include_next_obs and not self.has_next_obs:
+            raise ValueError(
+                "include_next_obs=True requested, but no next_obs values were stored."
+            )
 
         chunks_per_env = self.buffer_size // seq_len
         if self.num_envs == 1:
             obs = self.obs.unsqueeze(1)
+            next_obs = self.next_obs.unsqueeze(1)
             actions = self.actions.unsqueeze(1)
             raw_actions = self.raw_actions.unsqueeze(1)
             logprobs = self.logprobs.unsqueeze(1)
@@ -191,6 +212,7 @@ class RolloutBuffer:
             ep_dones = self.episode_dones.unsqueeze(1)
         else:
             obs = self.obs
+            next_obs = self.next_obs
             actions = self.actions
             raw_actions = self.raw_actions
             logprobs = self.logprobs
@@ -208,6 +230,7 @@ class RolloutBuffer:
             )
 
         c_obs = to_chunks(obs, (self.obs_dim,))
+        c_next_obs = to_chunks(next_obs, (self.obs_dim,)) if include_next_obs else None
         c_act = to_chunks(actions, (self.act_dim,))
         c_raw_act = to_chunks(raw_actions, (self.act_dim,)) if include_raw_actions else None
         c_logp = to_chunks(logprobs)
@@ -222,7 +245,7 @@ class RolloutBuffer:
         perm = np.random.permutation(total_chunks)
 
         for idx in np.array_split(perm, n_batches):
-            batch = (
+            batch = [
                 c_obs[idx].transpose(0, 1),
                 c_act[idx].transpose(0, 1),
                 c_logp[idx].transpose(0, 1),
@@ -231,8 +254,9 @@ class RolloutBuffer:
                 c_val[idx].transpose(0, 1),
                 c_hx[idx].unsqueeze(0),
                 c_ep_dones[idx].transpose(0, 1),
-            )
+            ]
             if include_raw_actions:
-                yield (*batch, c_raw_act[idx].transpose(0, 1))
-            else:
-                yield batch
+                batch.append(c_raw_act[idx].transpose(0, 1))
+            if include_next_obs:
+                batch.append(c_next_obs[idx].transpose(0, 1))
+            yield tuple(batch)

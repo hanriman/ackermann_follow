@@ -140,7 +140,8 @@ class LeWMModelFreeAgent(BaseAgent):
         obs: torch.Tensor,
         hx: torch.Tensor | None = None,
         episode_dones: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_step_hiddens: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         is_seq = obs.dim() == 3
         with torch.set_grad_enabled((not self.freeze_wm) and torch.is_grad_enabled()):
             z_obs = self.wm.encode(obs)
@@ -154,25 +155,36 @@ class LeWMModelFreeAgent(BaseAgent):
             gru_out, next_hx = self.gru(z_obs.unsqueeze(0), hx)
             if episode_dones is not None:
                 next_hx = next_hx * (1.0 - episode_dones).view(1, bsz, 1)
-            return torch.cat([z_obs, gru_out.squeeze(0)], dim=-1), next_hx, z_obs
+            feats = torch.cat([z_obs, gru_out.squeeze(0)], dim=-1)
+            if return_step_hiddens:
+                return feats, next_hx, z_obs, next_hx
+            return feats, next_hx, z_obs
 
         seq_len, bsz, _ = z_obs.shape
         if hx is None:
             hx = self.init_state(bsz, device=z_obs.device)
-        if episode_dones is None or not torch.any(episode_dones[:-1] > 0.5):
+        if (not return_step_hiddens) and (episode_dones is None or not torch.any(episode_dones[:-1] > 0.5)):
             gru_seq, next_hx = self.gru(z_obs, hx)
             if episode_dones is not None:
                 next_hx = next_hx * (1.0 - episode_dones[-1]).view(1, bsz, 1)
+            step_hxs = None
         else:
             outs = []
+            post_hxs = []
             cur_hx = hx
             for t in range(seq_len):
                 out_t, cur_hx = self.gru(z_obs[t : t + 1], cur_hx)
                 outs.append(out_t)
-                cur_hx = cur_hx * (1.0 - episode_dones[t]).view(1, bsz, 1)
+                post_hxs.append(cur_hx)
+                if episode_dones is not None:
+                    cur_hx = cur_hx * (1.0 - episode_dones[t]).view(1, bsz, 1)
             gru_seq = torch.cat(outs, dim=0)
             next_hx = cur_hx
-        return torch.cat([z_obs, gru_seq], dim=-1), next_hx, z_obs
+            step_hxs = torch.cat(post_hxs, dim=0) if return_step_hiddens else None
+        feats = torch.cat([z_obs, gru_seq], dim=-1)
+        if return_step_hiddens:
+            return feats, next_hx, z_obs, step_hxs
+        return feats, next_hx, z_obs
 
     def get_value(
         self,
@@ -241,24 +253,42 @@ class LeWMModelFreeAgent(BaseAgent):
         b_adv_all = buffer.advantages
         buffer.advantages = (b_adv_all - b_adv_all.mean()) / (b_adv_all.std() + 1e-8)
 
+        use_next = bool(buffer.has_next_obs)
         pg_losses, val_losses, entropy_losses, jepa_losses = [], [], [], []
         for _ in range(n_epochs):
             epoch_kls = []
-            for (
-                b_obs,
-                b_actions,
-                b_logprobs,
-                b_adv,
-                b_returns,
-                b_vals,
-                b_init_hx,
-                b_ep_dones,
-                b_raw_actions,
-            ) in buffer.get_recurrent_batches(
+            for batch in buffer.get_recurrent_batches(
                 num_mini_batches=num_mini_batches,
                 seq_len=seq_len,
                 include_raw_actions=True,
+                include_next_obs=use_next,
             ):
+                if use_next:
+                    (
+                        b_obs,
+                        b_actions,
+                        b_logprobs,
+                        b_adv,
+                        b_returns,
+                        b_vals,
+                        b_init_hx,
+                        b_ep_dones,
+                        b_raw_actions,
+                        b_next_obs,
+                    ) = batch
+                else:
+                    (
+                        b_obs,
+                        b_actions,
+                        b_logprobs,
+                        b_adv,
+                        b_returns,
+                        b_vals,
+                        b_init_hx,
+                        b_ep_dones,
+                        b_raw_actions,
+                    ) = batch
+                    b_next_obs = None
                 _, new_logprob, entropy, new_value = self.get_action_and_value(
                     b_obs,
                     action=b_actions,
@@ -297,21 +327,27 @@ class LeWMModelFreeAgent(BaseAgent):
 
                 # Auxiliary multi-step JEPA latent prediction + SIGReg over a randomly offset boundary-safe window
                 jepa_val = 0.0
-                if (not self.freeze_wm) and self.jepa_aux_coef > 0.0 and b_obs.shape[0] > 2:
-                    j_horizon = min(6, b_obs.shape[0] - 1)
-                    max_start = b_obs.shape[0] - 1 - j_horizon
+                max_len = b_obs.shape[0] if b_next_obs is not None else (b_obs.shape[0] - 1)
+                if (not self.freeze_wm) and self.jepa_aux_coef > 0.0 and max_len >= 2:
+                    j_horizon = min(6, max_len)
+                    max_start = max_len - j_horizon
                     t0 = int(torch.randint(0, max_start + 1, (1,)).item()) if max_start > 0 else 0
                     act_norm = self.unscale_action(b_actions[t0 : t0 + j_horizon]).clamp(-1.0, 1.0)
                     ep_sub = b_ep_dones[t0 : t0 + j_horizon]
-                    # Strict RolloutBuffer boundary mask: if ep_sub[t] == 1, b_obs[t+1] is a new episode reset
                     valid_mask = torch.ones_like(ep_sub)
-                    valid_mask[0] = 1.0 - ep_sub[0]
-                    for t in range(1, j_horizon):
-                        valid_mask[t] = valid_mask[t - 1] * (1.0 - ep_sub[t])
+                    if b_next_obs is not None:
+                        next_obs_sub = b_next_obs[t0 : t0 + j_horizon]
+                        for t in range(1, j_horizon):
+                            valid_mask[t] = valid_mask[t - 1] * (1.0 - ep_sub[t - 1])
+                    else:
+                        next_obs_sub = b_obs[t0 + 1 : t0 + 1 + j_horizon]
+                        valid_mask[0] = 1.0 - ep_sub[0]
+                        for t in range(1, j_horizon):
+                            valid_mask[t] = valid_mask[t - 1] * (1.0 - ep_sub[t])
                     if float(valid_mask.sum().item()) >= 1.0:
                         jepa_loss, _ = self.wm.compute_jepa_loss(
                             obs_seq=b_obs[t0 : t0 + j_horizon],
-                            next_obs_seq=b_obs[t0 + 1 : t0 + 1 + j_horizon],
+                            next_obs_seq=next_obs_sub,
                             actions_norm_seq=act_norm,
                             valid_mask=valid_mask,
                             episode_dones=ep_sub,
@@ -373,10 +409,20 @@ class LeWMModelFreeAgent(BaseAgent):
             ep_dones = batch["episode_dones"]
             valid_mask = batch["valid_mask"]
 
-            # Encode recurrent features along sequence
-            feats, _, _ = self._encode_features(obs_seq, episode_dones=ep_dones)
+            # Encode recurrent features along sequence and align next_feats with post-obs GRU state
+            feats, _, _, step_hxs = self._encode_features(
+                obs_seq, episode_dones=ep_dones, return_step_hiddens=True
+            )
             with torch.no_grad():
-                next_feats, _, _ = self._encode_features(next_obs_seq, episode_dones=ep_dones)
+                z_next_obs = self.wm.encode(next_obs_seq)
+                h_seq, bsz, _ = z_next_obs.shape
+                next_gru_out, _ = self.gru(
+                    z_next_obs.reshape(1, h_seq * bsz, self.latent_dim),
+                    step_hxs.reshape(1, h_seq * bsz, self.gru_hidden_dim),
+                )
+                next_feats = torch.cat(
+                    [z_next_obs, next_gru_out.view(h_seq, bsz, self.gru_hidden_dim)], dim=-1
+                )
                 next_act_norm, next_logp, _, _ = self.actor.sample(next_feats, return_physical=False)
                 alpha = self.log_alpha.exp().detach()
                 target_q = self.target_q_net.min_q(next_feats, next_act_norm) - alpha * next_logp
@@ -386,18 +432,7 @@ class LeWMModelFreeAgent(BaseAgent):
             q_err = (q1 - td_target).pow(2) + (q2 - td_target).pow(2)
             q_loss = (q_err * valid_mask).sum() / valid_mask.sum().clamp_min(1.0)
 
-            # Policy + temperature update on detached latent features
-            feats_det = feats.detach()
-            pi_act_norm, pi_logp, pi_ent, _ = self.actor.sample(feats_det, return_physical=False)
-            q_pi = self.q_net.min_q(feats_det, pi_act_norm)
-            alpha_det = self.log_alpha.exp().detach()
-            pi_loss_t = alpha_det * pi_logp - q_pi
-            pi_loss = (pi_loss_t * valid_mask).sum() / valid_mask.sum().clamp_min(1.0)
-
-            alpha_loss_t = -self.log_alpha * (pi_logp.detach() + self.target_entropy)
-            alpha_loss = (alpha_loss_t * valid_mask).sum() / valid_mask.sum().clamp_min(1.0)
-
-            loss = q_loss + pi_loss + alpha_loss
+            critic_loss = q_loss
             if (not self.freeze_wm) and self.jepa_aux_coef > 0.0:
                 jepa_loss, _ = self.wm.compute_jepa_loss(
                     obs_seq=obs_seq,
@@ -406,13 +441,36 @@ class LeWMModelFreeAgent(BaseAgent):
                     valid_mask=valid_mask,
                     episode_dones=ep_dones,
                 )
-                loss = loss + self.jepa_aux_coef * jepa_loss
+                critic_loss = critic_loss + self.jepa_aux_coef * jepa_loss
 
-            if not torch.isfinite(loss):
+            if not torch.isfinite(critic_loss):
                 continue
 
             optimizer.zero_grad()
-            loss.backward()
+            critic_loss.backward()
+
+            # Policy + temperature update on detached features with Q-net frozen so pi_loss never corrupts Q
+            feats_det = feats.detach()
+            q_params = list(self.q_net.parameters())
+            prev_flags = [p.requires_grad for p in q_params]
+            for p in q_params:
+                p.requires_grad_(False)
+            try:
+                pi_act_norm, pi_logp, pi_ent, _ = self.actor.sample(feats_det, return_physical=False)
+                q_pi = self.q_net.min_q(feats_det, pi_act_norm)
+                alpha_det = self.log_alpha.exp().detach()
+                pi_loss_t = alpha_det * pi_logp - q_pi
+                pi_loss = (pi_loss_t * valid_mask).sum() / valid_mask.sum().clamp_min(1.0)
+
+                alpha_loss_t = -self.log_alpha * (pi_logp.detach() + self.target_entropy)
+                alpha_loss = (alpha_loss_t * valid_mask).sum() / valid_mask.sum().clamp_min(1.0)
+                actor_alpha_loss = pi_loss + alpha_loss
+                if torch.isfinite(actor_alpha_loss):
+                    actor_alpha_loss.backward()
+            finally:
+                for p, flag in zip(q_params, prev_flags):
+                    p.requires_grad_(flag)
+
             nn.utils.clip_grad_norm_(self.parameters(), max_grad_norm)
             optimizer.step()
 

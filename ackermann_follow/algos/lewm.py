@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -114,6 +115,14 @@ class LeWMAgent(BaseAgent):
         self.planner.reset()
         return (belief, prev_act)
 
+    def reset_state_mask(
+        self,
+        state: tuple[torch.Tensor | None, torch.Tensor] | None,
+        done_mask: np.ndarray | torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor] | None:
+        self.planner.reset_mask(done_mask)
+        return super().reset_state_mask(state, done_mask)
+
     @torch.no_grad()
     def act(
         self,
@@ -165,6 +174,11 @@ class LeWMAgent(BaseAgent):
         rew_tgt = two_hot_encode(rewards, num_bins=self.num_bins)
         rew_ce = -(rew_tgt * F.log_softmax(rew_logits, dim=-1)).sum(dim=-1)
         rew_loss = (rew_ce * valid_mask).sum() / valid_mask.sum().clamp_min(1.0)
+        if self.use_recurrent_belief and z_state_seq.shape[0] > 1:
+            rew_filt_logits = self.reward_head.forward_logits(z_state_seq[1:], act_norm_seq[1:])
+            rew_filt_ce = -(rew_tgt[1:] * F.log_softmax(rew_filt_logits, dim=-1)).sum(dim=-1)
+            rew_filt_loss = (rew_filt_ce * valid_mask[1:]).sum() / valid_mask[1:].sum().clamp_min(1.0)
+            rew_loss = 0.5 * (rew_loss + rew_filt_loss)
 
         done_logits = self.termination_head.forward_logit(pred_latents)
         done_bce = F.binary_cross_entropy_with_logits(done_logits, terminateds, reduction="none")

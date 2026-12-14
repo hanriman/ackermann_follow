@@ -261,24 +261,42 @@ class HJEPAGRUPPOAgent(BaseAgent):
 
         k = self.macro_stride
         target_h = self.macro_stride * self.macro_horizon
+        use_next = bool(buffer.has_next_obs)
 
         for _ in range(n_epochs):
             epoch_kls = []
-            for (
-                b_obs,
-                b_actions,
-                b_logprobs,
-                b_adv,
-                b_returns,
-                b_vals,
-                b_init_hx,
-                b_ep_dones,
-                b_raw_actions,
-            ) in buffer.get_recurrent_batches(
+            for batch in buffer.get_recurrent_batches(
                 num_mini_batches=num_mini_batches,
                 seq_len=seq_len,
                 include_raw_actions=True,
+                include_next_obs=use_next,
             ):
+                if use_next:
+                    (
+                        b_obs,
+                        b_actions,
+                        b_logprobs,
+                        b_adv,
+                        b_returns,
+                        b_vals,
+                        b_init_hx,
+                        b_ep_dones,
+                        b_raw_actions,
+                        b_next_obs,
+                    ) = batch
+                else:
+                    (
+                        b_obs,
+                        b_actions,
+                        b_logprobs,
+                        b_adv,
+                        b_returns,
+                        b_vals,
+                        b_init_hx,
+                        b_ep_dones,
+                        b_raw_actions,
+                    ) = batch
+                    b_next_obs = None
                 _, new_logprob, entropy, new_value = self.get_action_and_value(
                     b_obs,
                     action=b_actions,
@@ -317,21 +335,26 @@ class HJEPAGRUPPOAgent(BaseAgent):
 
                 # Auxiliary 2-level H-JEPA (micro + macro) over a randomly offset boundary-safe window
                 seq_t = b_obs.shape[0]
-                max_valid_h = ((seq_t - 1) // k) * k
+                max_len = seq_t if b_next_obs is not None else (seq_t - 1)
+                max_valid_h = (max_len // k) * k
                 j_horizon = min(target_h, max_valid_h)
                 if (not self.freeze_wm) and self.jepa_aux_coef > 0.0 and j_horizon >= k:
-                    max_start = seq_t - 1 - j_horizon
+                    max_start = max_len - j_horizon
                     t0 = int(torch.randint(0, max_start + 1, (1,)).item()) if max_start > 0 else 0
                     obs_sub = b_obs[t0 : t0 + j_horizon]
-                    next_obs_sub = b_obs[t0 + 1 : t0 + 1 + j_horizon]
                     act_norm = self.unscale_action(b_actions[t0 : t0 + j_horizon]).clamp(-1.0, 1.0)
                     ep_sub = b_ep_dones[t0 : t0 + j_horizon]
 
-                    # Strict RolloutBuffer boundary mask: if ep_sub[t] == 1, b_obs[t+1] is a new episode reset
                     valid_mask = torch.ones_like(ep_sub)
-                    valid_mask[0] = 1.0 - ep_sub[0]
-                    for t in range(1, j_horizon):
-                        valid_mask[t] = valid_mask[t - 1] * (1.0 - ep_sub[t])
+                    if b_next_obs is not None:
+                        next_obs_sub = b_next_obs[t0 : t0 + j_horizon]
+                        for t in range(1, j_horizon):
+                            valid_mask[t] = valid_mask[t - 1] * (1.0 - ep_sub[t - 1])
+                    else:
+                        next_obs_sub = b_obs[t0 + 1 : t0 + 1 + j_horizon]
+                        valid_mask[0] = 1.0 - ep_sub[0]
+                        for t in range(1, j_horizon):
+                            valid_mask[t] = valid_mask[t - 1] * (1.0 - ep_sub[t])
 
                     if float(valid_mask.sum().item()) >= 1.0:
                         jepa_loss, j_info = self.wm.compute_hjepa_loss(

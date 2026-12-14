@@ -99,15 +99,16 @@ uv run python scripts/train.py \
   --start-stage 7 --vec-env async --num-envs 6 --eval-episodes 1 \
   --exp-name hjepa_1m_o2o --device auto
 
-# Evaluate all 7 stages (Mixed / Front-Only / Target-Lost Recovery, or --no-planner Policy Prior ablation)
-uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --episodes 5
-uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --spawn-mode front --episodes 5
-uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --stages 1 5 6 --spawn-mode lost --episodes 5
+# Evaluate all 7 stages on held-out seed=5000 (Mixed / Front-Only / Target-Lost / Noisy Sensors / --no-planner)
+uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --episodes 10
+uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --spawn-mode front --episodes 10
+uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --stages 1 5 6 --spawn-mode lost --episodes 10
+uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --sensor-noise --episodes 10
 uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --episodes 3 --no-planner
 uv run mjpython scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --stage 7 --render
 
-# Compare multiple runs (curriculum graduation speed + Mixed / Front / Lost tables)
-uv run python scripts/compare_runs.py --runs outputs/experiments/exp_* --episodes 5
+# Compare multiple runs (curriculum graduation speed + held-out Mixed / Front / Lost tables)
+uv run python scripts/compare_runs.py --runs outputs/experiments/exp_* --checkpoints best_model.pt latest_model.pt --episodes 10
 
 # Launch 3D Demo Show (choose Auto showcase or WASD Human Game Control)
 uv run python scripts/demo_3d.py

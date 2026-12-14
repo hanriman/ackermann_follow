@@ -38,10 +38,11 @@ class MuJoCoAckermannFollowEnv(gym.Env):
     """
     4-wheel Rear-Drive, Front-Ackermann target-following environment in MuJoCo.
 
-    Observation (`426-D` float32):
-        - `[0:64]`   Front depth camera rays (`85°` HFOV, right-to-left, normalized `[0, 1]`)
-        - `[64:424]` Planar 2D LiDAR rays (`360°`, CCW from `+X`, normalized `[0, 1]`)
-        - `[424:426]` Normalized proprioception `[v_norm, steer_norm]` in `[-1, 1]`
+    Observation (`490-D` float32):
+        - `[0:64]`    Front depth camera rays (`85°` HFOV, right-to-left, normalized `[0, 1]`)
+        - `[64:128]`  Front camera RGB target-detection mask (`{0.0, 1.0}`)
+        - `[128:488]` Planar 2D LiDAR rays (`360°`, CCW from `+X`, normalized `[0, 1]`)
+        - `[488:490]` Normalized proprioception `[v_norm, steer_norm]` in `[-1, 1]`
 
     Action (`2-D` float32):
         - `[v_cmd, steer_cmd]` in physical units (`m/s`, `rad`)
@@ -280,10 +281,13 @@ class MuJoCoAckermannFollowEnv(gym.Env):
         rng = self.np_random
         force_front = bool(options.get("force_front_spawn", False)) if options else False
         force_lost = bool(options.get("force_lost_spawn", False)) if options else False
+        disable_perturbations = (
+            bool(options.get("disable_target_perturbations", False)) if options else False
+        )
 
         self._adaptive_pacing = True
-        self._allow_pauses = not force_front
-        self._allow_reversals = (not force_front) and (stage in (1, 3, 4))
+        self._allow_pauses = not disable_perturbations
+        self._allow_reversals = (not disable_perturbations) and (stage in (1, 3, 4))
         self._speed_mult = 1.0
         self._behavior_timer = int(rng.integers(40, 101))
         self._wp_dir = 1
@@ -337,7 +341,7 @@ class MuJoCoAckermannFollowEnv(gym.Env):
             hx = float(np.clip(robot_x + dist * math.cos(robot_yaw + bearing), 1.25, 4.75))
             hy = float(np.clip(robot_y + dist * math.sin(robot_yaw + bearing), 0.85, 1.65))
             hyaw = float(rng.uniform(-0.20, 0.20))
-            if (not force_front) and rng.random() < 0.50:
+            if (not disable_perturbations) and rng.random() < 0.50:
                 self._adaptive_pacing = False
                 speed = float(rng.uniform(0.40, 0.58))
             else:
@@ -362,7 +366,7 @@ class MuJoCoAckermannFollowEnv(gym.Env):
                 np.clip(-lane_offset + float(rng.uniform(-0.10, 0.10)), -0.65, 0.65)
             )
             hyaw = float(rng.uniform(-0.15, 0.15))
-            if (not force_front) and rng.random() < 0.50:
+            if (not disable_perturbations) and rng.random() < 0.50:
                 self._adaptive_pacing = False
                 speed = float(rng.uniform(0.38, 0.54))
             else:
@@ -428,7 +432,7 @@ class MuJoCoAckermannFollowEnv(gym.Env):
             hx = float(np.clip(robot_x + dist * math.cos(robot_yaw + bearing), 1.25, 4.75))
             hy = float(np.clip(robot_y + dist * math.sin(robot_yaw + bearing), -0.65, 0.65))
             hyaw = float(rng.uniform(-0.15, 0.15))
-            if (not force_front) and rng.random() < 0.50:
+            if (not disable_perturbations) and rng.random() < 0.50:
                 self._adaptive_pacing = False
                 speed = float(rng.uniform(0.40, 0.56))
             else:
@@ -759,7 +763,10 @@ class MuJoCoAckermannFollowEnv(gym.Env):
         self._last_min_lidar = min_lidar
 
         dist, bearing, geom_in_fov = self._compute_target_metrics()
-        in_fov = geom_in_fov and (self._last_cam_target_visible or dist <= 1.15)
+        in_fov = geom_in_fov and (
+            self._last_cam_target_visible
+            or (dist <= 0.45 and self._last_min_front_cam >= dist - 0.15)
+        )
         self._prev_dist_err = abs(dist - self.cfg.target_follow_distance)
         self._prev_abs_bearing = abs(bearing)
 
@@ -791,7 +798,10 @@ class MuJoCoAckermannFollowEnv(gym.Env):
         obs, min_lidar = self._get_obs()
         self._last_min_lidar = min_lidar
         dist, bearing, geom_in_fov = self._compute_target_metrics()
-        in_fov = geom_in_fov and (self._last_cam_target_visible or dist <= 1.15)
+        in_fov = geom_in_fov and (
+            self._last_cam_target_visible
+            or (dist <= 0.45 and self._last_min_front_cam >= dist - 0.15)
+        )
         collision = self._check_collision()
 
         terminated = collision

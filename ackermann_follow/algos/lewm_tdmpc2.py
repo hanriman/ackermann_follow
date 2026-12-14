@@ -13,6 +13,7 @@ import copy
 import math
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -182,6 +183,14 @@ class LeWMTDMPC2Agent(BaseAgent):
         self.planner.reset()
         return (belief, prev_act)
 
+    def reset_state_mask(
+        self,
+        state: tuple[torch.Tensor | None, torch.Tensor] | None,
+        done_mask: np.ndarray | torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor] | None:
+        self.planner.reset_mask(done_mask)
+        return super().reset_state_mask(state, done_mask)
+
     @torch.no_grad()
     def act(
         self,
@@ -202,13 +211,16 @@ class LeWMTDMPC2Agent(BaseAgent):
             reward_fn=self.reward_head,
             value_fn=self.q_net.min_q,
             policy_fn=lambda z: self.policy_prior.deterministic(z, return_physical=False),
+            policy_sample_fn=lambda z: self.policy_prior.sample(z, return_physical=False)[0],
             termination_fn=self.termination_head,
             deterministic=deterministic,
         )
         phys_act = self.scale_action(norm_act)
         return phys_act, (next_belief, norm_act)
 
-    def compute_loss(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, float]]:
+    def _compute_wm_and_q_losses(
+        self, batch: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
         obs_seq = batch["obs"]
         next_obs_seq = batch["next_obs"]
         act_norm_seq = self.unscale_action(batch["actions"]).clamp(-1.0, 1.0)
@@ -238,7 +250,7 @@ class LeWMTDMPC2Agent(BaseAgent):
         ).unsqueeze(-1)
         weights = valid_mask * step_weights
 
-        # 2. Two-Hot Symlog Reward Loss along imagined JEPA rollout
+        # 2. Two-Hot Symlog Reward Loss along imagined JEPA rollout (+ filtered belief states)
         rew_logits = self.reward_head.forward_logits(z_rollout, act_norm_seq)
         rew_tgt = two_hot_encode(rewards, num_bins=self.num_bins, vmin=self.vmin, vmax=self.vmax)
         rew_ce = -(rew_tgt * F.log_softmax(rew_logits, dim=-1)).sum(dim=-1)
@@ -262,28 +274,55 @@ class LeWMTDMPC2Agent(BaseAgent):
         q2_ce = -(td_two_hot * F.log_softmax(q2_logits, dim=-1)).sum(dim=-1)
         td_loss = ((q1_ce + q2_ce) * weights).sum() / weights.sum().clamp_min(1.0)
 
-        # 5. Policy Prior Loss (maximize Q + entropy on detached latents)
-        z_pi_in = z_rollout.detach()
-        pi_act, _, pi_ent, _ = self.policy_prior.sample(z_pi_in, return_physical=False)
-        q_pi = self.q_net.min_q(z_pi_in, pi_act)
-        pi_loss_t = -(q_pi + self.entropy_coef * pi_ent)
-        pi_loss = (pi_loss_t * weights).sum() / weights.sum().clamp_min(1.0)
+        # Supervise filtered recurrent belief states on reward and Q when enabled
+        if self.wm.use_recurrent_belief and horizon > 1 and float(weights[1:].sum().item()) > 0.5:
+            rew_f_logits = self.reward_head.forward_logits(z_state_seq[1:], act_norm_seq[1:])
+            rew_f_ce = -(rew_tgt[1:] * F.log_softmax(rew_f_logits, dim=-1)).sum(dim=-1)
+            rew_f_loss = (rew_f_ce * weights[1:]).sum() / weights[1:].sum().clamp_min(1.0)
+            rew_loss = 0.5 * (rew_loss + rew_f_loss)
 
-        total_loss = (
+            q1_f, q2_f = self.q_net.forward_logits(z_state_seq[1:], act_norm_seq[1:])
+            q1_f_ce = -(td_two_hot[1:] * F.log_softmax(q1_f, dim=-1)).sum(dim=-1)
+            q2_f_ce = -(td_two_hot[1:] * F.log_softmax(q2_f, dim=-1)).sum(dim=-1)
+            td_f_loss = ((q1_f_ce + q2_f_ce) * weights[1:]).sum() / weights[1:].sum().clamp_min(1.0)
+            td_loss = 0.5 * (td_loss + td_f_loss)
+
+        wm_q_loss = (
             self.jepa_coef * jepa_loss
             + self.reward_coef * rew_loss
             + self.done_coef * done_loss
             + self.value_coef * td_loss
-            + pi_loss
         )
+        if self.wm.use_recurrent_belief and horizon > 1:
+            z_pi_in = torch.cat([z_rollout, z_state_seq[1:]], dim=0).detach()
+            pi_weights = torch.cat([weights, weights[1:]], dim=0)
+        else:
+            z_pi_in = z_rollout.detach()
+            pi_weights = weights
+
         metrics = {
-            "loss_pi": float(pi_loss.item()),
             "loss_v": float(td_loss.item()),
-            "entropy": float(pi_ent.mean().item()),
             "jepa_pred": float(jepa_info["jepa_pred_loss"].item()),
             "sigreg": float(jepa_info["sigreg_loss"].item()),
             "rew_loss": float(rew_loss.item()),
         }
+        return wm_q_loss, z_pi_in, pi_weights, metrics
+
+    def _compute_policy_loss(
+        self, z_pi_in: torch.Tensor, weights: torch.Tensor
+    ) -> tuple[torch.Tensor, float]:
+        pi_act, _, pi_ent, _ = self.policy_prior.sample(z_pi_in, return_physical=False)
+        q_pi = self.q_net.min_q(z_pi_in, pi_act)
+        pi_loss_t = -(q_pi + self.entropy_coef * pi_ent)
+        pi_loss = (pi_loss_t * weights).sum() / weights.sum().clamp_min(1.0)
+        return pi_loss, float(pi_ent.mean().item())
+
+    def compute_loss(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, float]]:
+        wm_q_loss, z_pi_in, pi_weights, metrics = self._compute_wm_and_q_losses(batch)
+        pi_loss, ent_mean = self._compute_policy_loss(z_pi_in, pi_weights)
+        total_loss = wm_q_loss + pi_loss
+        metrics["loss_pi"] = float(pi_loss.item())
+        metrics["entropy"] = ent_mean
         return total_loss, metrics
 
     def update_from_replay(
@@ -303,11 +342,31 @@ class LeWMTDMPC2Agent(BaseAgent):
         agg: dict[str, list[float]] = {}
         for _ in range(grad_steps):
             batch = replay.sample_sequences(batch_size=batch_size, horizon=horizon)
-            loss, metrics = self.compute_loss(batch)
-            if not torch.isfinite(loss):
+            wm_q_loss, z_pi_in, pi_weights, metrics = self._compute_wm_and_q_losses(batch)
+            if not torch.isfinite(wm_q_loss):
                 continue
+
             optimizer.zero_grad()
-            loss.backward()
+            wm_q_loss.backward()
+
+            # Freeze Q networks during policy-prior backward pass so pi_loss never corrupts Q
+            q_params = list(self.q_net.parameters())
+            prev_flags = [p.requires_grad for p in q_params]
+            for p in q_params:
+                p.requires_grad_(False)
+            try:
+                pi_loss, ent_mean = self._compute_policy_loss(z_pi_in, pi_weights)
+                if torch.isfinite(pi_loss):
+                    pi_loss.backward()
+                    metrics["loss_pi"] = float(pi_loss.item())
+                    metrics["entropy"] = ent_mean
+                else:
+                    metrics["loss_pi"] = 0.0
+                    metrics["entropy"] = 0.0
+            finally:
+                for p, flag in zip(q_params, prev_flags):
+                    p.requires_grad_(flag)
+
             nn.utils.clip_grad_norm_(self.parameters(), max_grad_norm)
             optimizer.step()
 

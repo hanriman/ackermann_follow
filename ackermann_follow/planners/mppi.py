@@ -7,6 +7,28 @@ from typing import Callable
 import torch
 
 
+def _sample_pi_step(
+    *latents: torch.Tensor,
+    bsz: int,
+    n_pi: int,
+    act_dim: int,
+    det_fn: Callable[..., torch.Tensor],
+    sample_fn: Callable[..., torch.Tensor] | None,
+) -> torch.Tensor:
+    """Sample 1 deterministic + (n_pi - 1) stochastic policy-prior actions in [-1, 1]."""
+    if n_pi == 1:
+        return torch.clamp(det_fn(*latents), -1.0, 1.0)
+    grids = [z.view(bsz, n_pi, z.shape[-1]) for z in latents]
+    a_det = torch.clamp(det_fn(*(g[:, 0, :] for g in grids)), -1.0, 1.0).unsqueeze(1)
+    z_rest = [g[:, 1:, :].reshape(bsz * (n_pi - 1), g.shape[-1]) for g in grids]
+    if sample_fn is not None:
+        a_sto = torch.clamp(sample_fn(*z_rest), -1.0, 1.0)
+    else:
+        a_mean = det_fn(*z_rest)
+        a_sto = torch.clamp(a_mean + 0.15 * torch.randn_like(a_mean), -1.0, 1.0)
+    return torch.cat([a_det, a_sto.view(bsz, n_pi - 1, act_dim)], dim=1).reshape(bsz * n_pi, act_dim)
+
+
 class MPPIPlanner:
     """
     Batched MPPI trajectory optimizer over a learned latent dynamics model.
@@ -44,6 +66,13 @@ class MPPIPlanner:
     def reset(self) -> None:
         self._prev_mean = None
 
+    def reset_mask(self, done_mask: torch.Tensor | list[bool]) -> None:
+        if self._prev_mean is None:
+            return
+        mask = torch.as_tensor(done_mask, dtype=torch.bool, device=self._prev_mean.device)
+        if mask.numel() == self._prev_mean.shape[0]:
+            self._prev_mean[mask] = 0.0
+
     @torch.no_grad()
     def plan(
         self,
@@ -52,6 +81,7 @@ class MPPIPlanner:
         reward_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         value_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         policy_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        policy_sample_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         termination_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         deterministic: bool = True,
     ) -> torch.Tensor:
@@ -73,13 +103,20 @@ class MPPIPlanner:
         n_pi = self.num_pi_trajs if policy_fn is not None else 0
         n_gauss = self.num_samples - n_pi
 
-        # Precompute policy-guided trajectories once from z0
+        # Precompute policy-guided trajectories: 1 deterministic mean + (n_pi - 1) stochastic samples
         pi_actions = None
         if n_pi > 0 and policy_fn is not None:
             pi_acts_list = []
             z_pi = z0.unsqueeze(1).expand(bsz, n_pi, latent_dim).reshape(bsz * n_pi, latent_dim)
             for _ in range(self.horizon):
-                a_pi = torch.clamp(policy_fn(z_pi), -1.0, 1.0)
+                a_pi = _sample_pi_step(
+                    z_pi,
+                    bsz=bsz,
+                    n_pi=n_pi,
+                    act_dim=self.act_dim,
+                    det_fn=policy_fn,
+                    sample_fn=policy_sample_fn,
+                )
                 pi_acts_list.append(a_pi.view(bsz, n_pi, self.act_dim))
                 z_pi = predict_next_fn(z_pi, a_pi)
             pi_actions = torch.stack(pi_acts_list, dim=2)  # [B, n_pi, H, A]
@@ -211,6 +248,8 @@ class HierarchicalMPPIPlanner:
         value_lo_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         policy_lo_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         policy_hi_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        policy_lo_sample_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+        policy_hi_sample_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         term_lo_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         term_hi_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         deterministic: bool = True,
@@ -251,14 +290,22 @@ class HierarchicalMPPIPlanner:
         n_pi = min(self.num_pi_trajs, n_samples) if has_pi else 0
         n_gauss = n_samples - n_pi
 
-        # Precompute policy-prior candidate trajectories once from (z_lo_0, z_hi_0)
+        # Precompute policy-prior candidate trajectories: 1 deterministic + (n_pi - 1) stochastic
         pi_actions = None
         if n_pi > 0 and policy_lo_fn is not None:
             pi_lo_list = []
             z_lo_pi = z_lo_0.unsqueeze(1).expand(bsz, n_pi, d_lo).reshape(bsz * n_pi, d_lo)
             z_hi_ctx_pi = z_hi_0.unsqueeze(1).expand(bsz, n_pi, d_hi).reshape(bsz * n_pi, d_hi)
             for _ in range(self.micro_horizon):
-                a_lo = torch.clamp(policy_lo_fn(z_lo_pi, z_hi_ctx_pi), -1.0, 1.0)
+                a_lo = _sample_pi_step(
+                    z_lo_pi,
+                    z_hi_ctx_pi,
+                    bsz=bsz,
+                    n_pi=n_pi,
+                    act_dim=self.act_dim,
+                    det_fn=policy_lo_fn,
+                    sample_fn=policy_lo_sample_fn,
+                )
                 pi_lo_list.append(a_lo.view(bsz, n_pi, self.act_dim))
                 z_lo_pi = predict_lo_fn(z_lo_pi, a_lo, z_hi_ctx_pi)
             pi_lo_chunk = torch.stack(pi_lo_list, dim=2)  # [B, n_pi, H_micro, A]
@@ -270,11 +317,17 @@ class HierarchicalMPPIPlanner:
                 z_hi_pi = predict_hi_fn(z_hi_ctx_pi, u0_pi)
                 pi_hi_list = []
                 for _ in range(self.macro_tail_steps):
-                    a_hi = (
-                        torch.clamp(policy_hi_fn(z_hi_pi), -1.0, 1.0)
-                        if policy_hi_fn is not None
-                        else pi_lo_list[-1].reshape(bsz * n_pi, self.act_dim)
-                    )
+                    if policy_hi_fn is not None:
+                        a_hi = _sample_pi_step(
+                            z_hi_pi,
+                            bsz=bsz,
+                            n_pi=n_pi,
+                            act_dim=self.act_dim,
+                            det_fn=policy_hi_fn,
+                            sample_fn=policy_hi_sample_fn,
+                        )
+                    else:
+                        a_hi = pi_lo_list[-1].reshape(bsz * n_pi, self.act_dim)
                     pi_hi_list.append(a_hi.view(bsz, n_pi, self.act_dim))
                     z_hi_pi = predict_hi_fn(z_hi_pi, macro_act_const_fn(a_hi))
                 pi_hi_chunk = torch.stack(pi_hi_list, dim=2)  # [B, n_pi, H_macro, A]

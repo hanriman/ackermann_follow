@@ -33,6 +33,7 @@ def evaluate_agent(
     render: bool = False,
     realtime: bool = True,
     spawn_mode: str = "mixed",
+    sensor_noise: bool = False,
 ) -> dict[str, Any]:
     """
     Run deterministic evaluation episodes across the requested curriculum stages.
@@ -40,6 +41,7 @@ def evaluate_agent(
     Args:
         spawn_mode: `"mixed"` (default env reset), `"front"` (`force_front_spawn=True`),
             or `"lost"` (`force_lost_spawn=True` for behind-car target-lost recovery).
+        sensor_noise: If True, enables sensory and floor friction randomization during evaluation.
     """
     mode = str(spawn_mode).lower()
     if mode not in ("mixed", "front", "lost"):
@@ -53,6 +55,9 @@ def evaluate_agent(
     stage_breakdown: dict[int, dict[str, float]] = {}
     dt = env.unwrapped.cfg.dt
     goal_dist = float(env.unwrapped.cfg.target_follow_distance)
+    prev_sensor_noise = getattr(env.unwrapped, "sensor_noise", False)
+    if hasattr(env.unwrapped, "set_sensor_noise"):
+        env.unwrapped.set_sensor_noise(bool(sensor_noise))
 
     was_training = agent.training
     agent.eval()
@@ -137,6 +142,8 @@ def evaluate_agent(
             total_fov_steps += stg_fov_steps
             total_steps += stg_steps
     finally:
+        if hasattr(env.unwrapped, "set_sensor_noise"):
+            env.unwrapped.set_sensor_noise(bool(prev_sensor_noise))
         if was_training:
             agent.train()
 
@@ -149,5 +156,6 @@ def evaluate_agent(
         "collision_rate": float(total_collisions / max(1, total_episodes)),
         "target_in_fov_rate": float(total_fov_steps / max(1, total_steps)),
         "spawn_mode": mode,
+        "sensor_noise": bool(sensor_noise),
         "stage_breakdown": stage_breakdown,
     }

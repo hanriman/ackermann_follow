@@ -1,8 +1,8 @@
 # Recurrent Spatial PPO (GRU PPO)
 algo: "gru_ppo"
 algorithm:
-  total_timesteps: 1200000
-  num_envs: 8
+  total_timesteps: 2400000
+  num_envs: 6
   n_steps: 512
   seq_len: 64
   num_mini_batches: 8
@@ -19,7 +19,7 @@ algorithm:
   target_kl: 0.03
 
 evaluation:
-  eval_freq: 36864
+  eval_freq: 73728
   n_eval_episodes: 3
   save_best_only: false
 
