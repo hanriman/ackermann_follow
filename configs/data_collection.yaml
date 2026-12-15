@@ -5,7 +5,7 @@ total_steps: 280000          # 40,000 transitions per stage x 7 stages
 stages: [1, 2, 3, 4, 5, 6, 7]
 shard_size: 70000            # 4 compact float16 shards (~30 MB compressed each)
 obs_dtype: "float16"
-num_envs: 6
+num_envs: 8
 vec_env: "async"
 device: "cpu"
 seed: 77
@@ -14,7 +14,7 @@ sources:
   - name: "expert"
     kind: "checkpoint"
     weight: 0.40
-    checkpoint: "outputs/experiments/<clean_1m_gru_ppo_run>/checkpoints/best_model.pt"
+    checkpoint: "outputs/experiments/exp_20261214_184305_mac_1m_gru_ppo_s42/checkpoints/best_model.pt"
     sensor_noise_prob: 0.50
     action_noise:
       type: "gaussian"
@@ -24,7 +24,7 @@ sources:
   - name: "noisy_expert"
     kind: "checkpoint"
     weight: 0.30
-    checkpoint: "outputs/experiments/<clean_1m_gru_ppo_run>/checkpoints/best_model.pt"
+    checkpoint: "outputs/experiments/exp_20261214_184305_mac_1m_gru_ppo_s42/checkpoints/best_model.pt"
     sensor_noise_prob: 1.00
     action_noise:
       type: "ou_burst"
@@ -39,9 +39,9 @@ sources:
     kind: "checkpoint_pool"
     weight: 0.20
     checkpoints:
-      - "outputs/experiments/<clean_1m_gru_ppo_run>/checkpoints/graduated_stage_1.pt"
-      - "outputs/experiments/<clean_1m_gru_ppo_run>/checkpoints/graduated_stage_3.pt"
-      - "outputs/experiments/<clean_1m_gru_ppo_run>/checkpoints/graduated_stage_5.pt"
+      - "outputs/experiments/exp_20261214_184305_mac_1m_gru_ppo_s42/checkpoints/graduated_stage_1.pt"
+      - "outputs/experiments/exp_20261214_184305_mac_1m_gru_ppo_s42/checkpoints/graduated_stage_3.pt"
+      - "outputs/experiments/exp_20261214_184305_mac_1m_gru_ppo_s42/checkpoints/graduated_stage_5.pt"
     sensor_noise_prob: 0.50
     action_noise:
       type: "ou"

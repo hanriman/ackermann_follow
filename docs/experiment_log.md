@@ -4,10 +4,55 @@ Reverse-chronological record (**latest at the top**) of all architectural design
 
 ---
 
-## Current Best Benchmarks (`1.00 m` Follow Goal, 7 Stages × 3 Deterministic Episodes = 21 Episodes)
+## Current Best Benchmarks (`1.00 m` Follow Goal, Held-Out `seed=5000`, 7 Stages × 10 Episodes = 70 Episodes)
 
-> [!NOTE]
-> **Historical Pre-Fix Runs (Superseded):** The `2026-12-09` benchmarks below (and the `2026-12-12` `clean_1m_*_s42` 3-arm runs) were collected prior to fixing `belief_gru` zero-gradient drift, `1/128` JEPA cosine loss scaling, `num_pi_trajs` deterministic cloning, `force_front_spawn` perturbation coupling, and `seed=1000` validation overlap. Re-run controlled benchmarks on held-out `seed=5000` before citing final numbers.
+Post-fix (`eb1cae9`) controlled runs trained sequentially on Apple M4 Pro (`24 GB` RAM, `seed=42`) and evaluated on disjoint held-out `seed=5000` (`episodes=10` per stage). All `outputs/` artifacts from pre-fix runs were wiped prior to these runs.
+
+| Model / Variant | Run Dir | Mode | Mixed Return (S1–S7) | Front-Spawn Return | Target-Lost Return (S1,S5,S6) | Mixed MAE | Mixed FOV | Mixed Coll | Lost Coll |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`lewm_rl_modelfree` (`best_model`)** | `exp_20261214_190849_mac_1m_lewm_ppo_s42` | Model-free PPO + LeWM JEPA (`2.4M` steps) | `+1012.76` | `+1021.59` | **`+892.61`** | **`0.49 m`** | `84.3%` | `12.9%` | **`3.3%`** |
+| **`gru_ppo` (`latest_model`)** | `exp_20261214_184305_mac_1m_gru_ppo_s42` | Model-free GRU PPO (`2.4M` steps) | **`+1024.94`** | **`+1095.64`** | `+490.72` | `0.52 m` | `85.7%` | `12.9%` | `30.0%` |
+| **`gru_ppo` (`best_model`)** | `exp_20261214_184305_mac_1m_gru_ppo_s42` | Model-free GRU PPO (`2.4M` steps) | `+975.15` | `+1054.33` | `+406.06` | `0.49 m` | **`86.8%`** | `21.4%` | `40.0%` |
+| **`hjepa_gru_ppo` (`best_model`)** | `exp_20261214_193831_mac_1m_hjepa_gru_ppo_s42` | Model-free GRU PPO + H-JEPA (`2.4M` steps) | `+969.75` | `+1026.20` | `+684.71` (`+713.53` latest) | `0.54 m` | `80.6%` | `15.7%` | `16.7%` (`6.7%` latest) |
+| **`hjepa_tdmpc2` O2O (`best_model`)** | `exp_20261214_210110_mac_1m_hjepa_tdmpc2_o2o` | Policy Prior (`--no-planner`, `122.9k` O2O) | `+508.30` | `—` | `—` | `1.56 m` | `53.7%` | **`8.6%`** | `—` |
+| **`hjepa_tdmpc2` O2O (`best_model`)** | `exp_20261214_210110_mac_1m_hjepa_tdmpc2_o2o` | Hierarchical MPPI (`122.9k` O2O) | `+408.23` | `+469.60` | `+33.07` | `1.85 m` | `42.6%` | `11.4%` | `16.7%` |
+| **`hjepa_tdmpc2` Offline (`best_model`)** | `exp_20261214_202901_mac_1m_hjepa_tdmpc2_offline` | Policy Prior (`--no-planner`, `0` online) | `+411.20` | `—` | `—` | `1.57 m` | `55.0%` | `34.3%` | `—` |
+| **`hjepa_tdmpc2` Offline (`best_model`)** | `exp_20261214_202901_mac_1m_hjepa_tdmpc2_offline` | Hierarchical MPPI (`0` online) | `+395.05` | `+403.95` | `+115.69` | `1.38 m` | `49.4%` | `17.1%` | `23.3%` |
+
+---
+
+## 2026-12-14 (Post-Fix Rerun) — Local Apple M4 Pro Controlled `1.00 m` Benchmark (`eb1cae9`)
+
+### Hardware Calibration (Apple M4 Pro, 24 GB RAM)
+- **PPO (`--vec-env async`):** `num_envs=8, torch-threads=2, device=cpu` gave `6743.7` rollout SPS (`829.8` total BPTT SPS on `hjepa_gru_ppo`, `886.0` on `gru_ppo`), outperforming `mps` (`1414.9` rollout SPS) and `num_envs=6` (`4444.3` rollout SPS).
+- **Offline `hjepa_tdmpc2`:** `--device mps` ran `4.1×` faster per gradient update (`0.104 s/step` vs `0.429 s/step` CPU on `B=64, H=20`), completing `460,800` offline steps in `17m58s` and `122,880` O2O steps (`--num-envs 8 --vec-env async`) in `16m3s`.
+
+### Track A: Controlled 3-Arm From-Scratch `1.00 m` PPO Benchmark (`2.4M` steps/arm, `seed=42`)
+- **Curriculum Sample Efficiency (Steps to Unlock Stage):**
+  - `gru_ppo` (`25m25s`, `1631` med SPS): `S2=368k`, `S3=1032k`, `S4=1216k`, `S5=1384k`, `S6=1515k`, `S7=1556k`.
+  - `lewm_rl_modelfree` (`28m54s`, `1433` med SPS): `S2=483k`, `S3=827k`, `S4=937k`, `S5=1294k`, `S6=1372k`, **`S7=1421k`** (earliest Stage 7 graduation, `135k` steps ahead of `gru_ppo`).
+  - `hjepa_gru_ppo` (`34m15s`, `1169` med SPS): `S2=442k`, `S3=786k`, `S4=1273k`, `S5=1462k`, `S6=1503k`, `S7=1548k`.
+- **Clean Held-Out Evaluation (`seed=5000`, `episodes=10`/stage, `benchmark_mac_1m_ppo_clean.json`):**
+  - **Mixed 7-Stage:** `gru_ppo (latest)` `+1024.94` (`0.52 m`, `85.7%` FOV, `12.9%` Coll), `lewm_rl_modelfree (best)` `+1012.76` (`0.49 m`, `84.3%` FOV, `12.9%` Coll), `gru_ppo (best)` `+975.15` (`0.49 m`, `86.8%` FOV, `21.4%` Coll), `hjepa_gru_ppo (best)` `+969.75` (`0.54 m`, `80.6%` FOV, `15.7%` Coll).
+  - **Target-Lost Recovery (`force_lost_spawn=True`, Stages 1, 5, 6):** `lewm_rl_modelfree (best)` achieved **`+892.61`** (`0.78 m` MAE, `80.6%` FOV, **`3.3%` Coll**; `latest`: `+888.48`, `3.3%` Coll), followed by `hjepa_gru_ppo` (`latest`: `+713.53`, `6.7%` Coll; `best`: `+684.71`, `16.7%` Coll), while `gru_ppo` lagged at `+406.06` (`best`, `40.0%` Coll) / `+490.72` (`latest`, `30.0%` Coll).
+- **Sensor-Noise Held-Out Evaluation (`--sensor-noise`, `best_model.pt`, `seed=5000`, `episodes=10`, `benchmark_mac_1m_ppo_noisy.json`):**
+  - **Mixed 7-Stage:** `gru_ppo` `+1009.57` (`0.48 m`, `88.8%` FOV, `17.1%` Coll), `lewm_rl_modelfree` `+995.26` (`0.46 m`, `87.2%` FOV, `18.6%` Coll), `hjepa_gru_ppo` `+944.56` (`0.56 m`, `82.9%` FOV, `20.0%` Coll).
+  - **Front-Spawn 7-Stage:** `gru_ppo` `+1081.48` (`0.37 m`, `90.5%` FOV, `12.9%` Coll), `hjepa_gru_ppo` `+1011.86` (`0.43 m`, `85.3%` FOV, `17.1%` Coll), `lewm_rl_modelfree` `+1002.71` (`0.42 m`, `86.3%` FOV, `18.6%` Coll).
+  - **Target-Lost Recovery (`--sensor-noise`):** `lewm_rl_modelfree` maintained **`+828.01`** (`0.70 m` MAE, `76.3%` FOV, **`10.0%` Coll**) vs `hjepa_gru_ppo` `+514.24` (`23.3%` Coll) and `gru_ppo` `+418.31` (`40.0%` Coll).
+- **World-Model Health (TensorBoard):** `lewm_rl_modelfree` `losses/jepa_aux` decayed `0.4368 -> 0.2523`; `hjepa_gru_ppo` remained non-collapsed throughout (`jepa_pred_lo`: `0.2516 -> 0.1400`, `jepa_pred_hi`: `0.2968 -> 0.2042`, `sigreg_lo`: `0.5772 -> 0.2071`, `sigreg_hi`: `0.5611 -> 0.1961`, `z_lo_std=0.7978`, `z_hi_std=0.7915`).
+
+### Clean `1.00 m` Multi-Quality Dataset (`outputs/datasets/ackbot_7stage_1m_mixed_280k`)
+- Collected in `46s` (`~7.8k SPS`, `8` async envs) from `exp_20261214_184305_mac_1m_gru_ppo_s42`: `280,000` `float16` transitions (`40,000`/stage across S1..S7, `754` episodes, `124.81 MB`, `finite_check=true`).
+- Quality breakdown (`dataset_report.json`): `expert` (`112k`, mean rew `1.568`, FOV `87.4%`, `14.2%` CollEp), `noisy_expert` (`84k`, `1.131`, FOV `71.0%`, `28.2%` CollEp), `mid_checkpoints` (`56k` from `graduated_stage_{1,3,5}.pt`, `0.767`, FOV `66.0%`), `exploratory` (`28k`, `0.068`, FOV `55.5%`).
+
+### Track B: `hjepa_tdmpc2` Offline (`460.8k` steps) & O2O (`122.9k` steps)
+- **Offline (`exp_20261214_202901_mac_1m_hjepa_tdmpc2_offline`, `--bc-coef 0.50 --cql-coef 0.05 --wm-pretrain-steps 250 --device mps`, `best_model.pt` @ `230.4k`):**
+  - Hierarchical MPPI cut Mixed collisions in half vs policy prior (`17.1%` vs `34.3%`) and improved Dist MAE (`1.38 m` vs `1.57 m`), with Mixed return `+395.05` (MPPI) vs `+411.20` (`--no-planner`). Under `--sensor-noise`, `--no-planner` scored `+437.16` (`1.21 m` MAE, `60.7%` FOV, `40.0%` Coll).
+- **Offline-to-Online (`exp_20261214_210110_mac_1m_hjepa_tdmpc2_o2o`, `--bc-coef 0.25 --cql-coef 0.0 --offline-ratio 0.50 --device mps`, `best_model.pt` @ `122.9k`):**
+  - Raising online BC anchoring to `0.25` prevented the prior collapse seen in pre-fix `v2` (`bc_coef=0.05`): `--no-planner` improved to **`+508.30`** clean (`1.56 m` MAE, `53.7%` FOV, **`8.6%` Coll**) and **`+566.65`** noisy (`1.21 m` MAE, `61.7%` FOV, `17.1%` Coll).
+  - Hierarchical MPPI reached `+408.23` Mixed (`11.4%` Coll) and `+469.60` Front-Spawn (`8.6%` Coll), while Target-Lost MPPI scored `+33.07` (`16.7%` Coll) due to `H=20` latent rollout inaccuracy off-distribution.
+  - World-model / Q health (TB at `122.9k`): `z_lo_std=1.0098`, `z_hi_std=0.9700`, `sigreg_lo=0.0357`, `sigreg_hi=0.0266`, `jepa_pred_lo=0.1638`, `jepa_pred_hi=0.2669`, `q_scale_lo=11.52`, `q_scale_hi=34.96`.
+- **Recorded Showcase Videos (`outputs/videos/`):** `lewm_ppo_stages1357_s5000.mp4` (`S1 +850.5`, `S3 +618.0`, `S5 +1352.1`, `S7 +1638.3`, 0 collisions), `lewm_ppo_custom_scenarios.mp4`, `hjepa_tdmpc2_o2o_stages137_s5000.mp4` (`S1 +855.4`, `S3 +273.7`, `S7 +248.2`, 0 collisions).
 
 ---
 
@@ -34,6 +79,11 @@ Reverse-chronological record (**latest at the top**) of all architectural design
 ### Verification
 - `ruff check ackermann_follow scripts tests`: `All checks passed!`
 - `pytest` headless + 3D demo suites: `44 passed` (`39` core + `5` demo_3d).
+
+### Historical Pre-Fix Benchmarks (`2026-12-09`, Superseded by Post-Fix Runs Above)
+
+> [!NOTE]
+> The table below reflects pre-fix (`2026-12-09`) runs retained solely for historical comparison prior to the `eb1cae9` fixes and `outputs/` wipe.
 
 | Model / Variant | Checkpoint | Inference Mode | Composite (S1–S7) | FOV Lock | Collision Rate | S1 | S2 | S3 | S4 | S5 | S6 | S7 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
