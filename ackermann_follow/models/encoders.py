@@ -1,4 +1,4 @@
-"""Shared 490-D spatial sensor encoder (CoordConv + Polar Soft-Argmin) for AckBot."""
+"""Shared spatial sensor encoder (CoordConv + Polar Soft-Argmin) for AckBot (`400-D` with `270°` LiDAR)."""
 
 from __future__ import annotations
 
@@ -38,11 +38,11 @@ class _CircularConv1d(nn.Module):
 
 class SpatialSensorEncoder(nn.Module):
     """
-    Encodes the canonical 490-D AckBot observation into a compact spatial latent vector:
+    Encodes the canonical 400-D AckBot observation into a compact spatial latent vector:
       - [0 : 64]    Front camera depth (normalized [0, 1])
       - [64 : 128]  Front camera RGB target mask ({0.0, 1.0})
-      - [128 : 488] 360-deg planar LiDAR (normalized [0, 1])
-      - [488 : 490] Proprioceptive state [v_norm, steer_norm] in [-1, 1]
+      - [128 : 398] 270-deg planar LiDAR (-135 to +135 deg, normalized [0, 1])
+      - [398 : 400] Proprioceptive state [v_norm, steer_norm] in [-1, 1]
     """
 
     def __init__(
@@ -74,9 +74,16 @@ class SpatialSensorEncoder(nn.Module):
         self.register_buffer(
             "cam_angles", torch.linspace(-1.0, 1.0, self.cam_dim, dtype=torch.float32)
         )
-        lidar_angles = torch.linspace(0.0, 2.0 * math.pi, self.lidar_dim + 1, dtype=torch.float32)[
-            :-1
-        ]
+        is_circular_lidar = cfg.lidar_fov_deg >= 359.5
+        if self.lidar_dim == cfg.lidar_samples:
+            lidar_angles = torch.as_tensor(cfg.lidar_angles_rad(), dtype=torch.float32)
+        elif is_circular_lidar:
+            lidar_angles = torch.linspace(0.0, 2.0 * math.pi, self.lidar_dim + 1, dtype=torch.float32)[
+                :-1
+            ]
+        else:
+            half = 0.5 * cfg.lidar_fov_rad
+            lidar_angles = torch.linspace(-half, half, self.lidar_dim, dtype=torch.float32)
         self.register_buffer("lidar_cos", torch.cos(lidar_angles))
         self.register_buffer("lidar_sin", torch.sin(lidar_angles))
 
@@ -93,11 +100,17 @@ class SpatialSensorEncoder(nn.Module):
             nn.Tanh(),
         )
 
-        # 2. 360-deg LiDAR Branch (360 rays -> circular 1D CoordConv + Max/AvgPool(8) + 11 polar features)
+        # 2. LiDAR Branch (circular Conv1d for 360-deg, zero-padded Conv1d for <360-deg + 11 polar features)
+        if is_circular_lidar:
+            lidar_conv1: nn.Module = _CircularConv1d(3, 16, kernel_size=7, stride=3, padding=3)
+            lidar_conv2: nn.Module = _CircularConv1d(16, 32, kernel_size=5, stride=3, padding=2)
+        else:
+            lidar_conv1 = layer_init(nn.Conv1d(3, 16, kernel_size=7, stride=3, padding=3))
+            lidar_conv2 = layer_init(nn.Conv1d(16, 32, kernel_size=5, stride=3, padding=2))
         self.lidar_conv = nn.Sequential(
-            _CircularConv1d(3, 16, kernel_size=7, stride=3, padding=3),
+            lidar_conv1,
             nn.SiLU(),
-            _CircularConv1d(16, 32, kernel_size=5, stride=3, padding=2),
+            lidar_conv2,
             nn.SiLU(),
         )
         self.lidar_proj = nn.Sequential(
@@ -171,13 +184,12 @@ class SpatialSensorEncoder(nn.Module):
         )
         h_cam = self.cam_proj(torch.cat([cam_conv_out, cam_polar], dim=-1))
 
-        # Differentiable circular polar soft-argmin & 8-sector summaries for 360-deg LiDAR
+        # Differentiable polar soft-argmin & 8-sector summaries across the full LiDAR arc
         lidar_w = torch.softmax(lidar_prox * 12.0, dim=-1)
         lidar_soft_cos = (lidar_w * self.lidar_cos).sum(dim=-1, keepdim=True)
         lidar_soft_sin = (lidar_w * self.lidar_sin).sum(dim=-1, keepdim=True)
         lidar_max_prox = lidar_prox.max(dim=-1, keepdim=True).values
-        sector_size = self.lidar_dim // 8
-        lidar_sectors = lidar_prox[:, : sector_size * 8].view(-1, 8, sector_size).max(dim=-1).values
+        lidar_sectors = F.adaptive_max_pool1d(lidar_prox.unsqueeze(1), 8).squeeze(1)
         lidar_polar = torch.cat(
             [lidar_soft_cos, lidar_soft_sin, lidar_max_prox, lidar_sectors], dim=-1
         )

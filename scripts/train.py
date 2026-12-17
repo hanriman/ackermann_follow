@@ -4,20 +4,16 @@ Unified Multi-Algorithm Training Entrypoint for AckBot.
 
 Supports:
   - gru_ppo           : Recurrent Spatial PPO (on-policy BPTT)
-  - hjepa_gru_ppo     : Hierarchical JEPA + Recurrent Spatial GRU-PPO (on-policy BPTT)
   - lewm              : LeWorldModel (JEPA + SIGReg + MPPI planning)
   - lewm_rl_modelfree : LeWM + Model-Free RL (PPO or SAC)
   - lewm_tdmpc2       : LeWM + TD-MPC2 (JEPA dynamics + Two-Hot Q/Reward + MPPI)
-  - hjepa_tdmpc2      : Hierarchical JEPA + TD-MPC2 (Micro/Macro JEPA + Hierarchical MPPI)
 
 Examples:
   uv run python scripts/train.py --algo gru_ppo --exp-name ppo_run
-  uv run python scripts/train.py --algo hjepa_gru_ppo --exp-name hjepa_ppo_run
-  uv run python scripts/train.py --algo lewm --exp-name lewm_wm
+  uv run python scripts/train.py --algo lewm --dataset outputs/datasets/ackbot_7stage_1m_270_mixed_280k --exp-name lewm_pretrain
   uv run python scripts/train.py --algo lewm_rl_modelfree --exp-name lewm_ppo
+  uv run python scripts/train.py --algo lewm_rl_modelfree --warm-start-wm outputs/experiments/<lewm_pretrain>/checkpoints/latest_model.pt --exp-name lewm_pretrained_ppo
   uv run python scripts/train.py --algo lewm_tdmpc2 --exp-name tdmpc2_run
-  uv run python scripts/train.py --algo hjepa_tdmpc2 --dataset outputs/datasets/ackbot_7stage_mixed_280k --start-stage 7
-  uv run python scripts/train.py --algo hjepa_tdmpc2 --preload-dataset outputs/datasets/ackbot_7stage_mixed_280k --offline-grad-steps 2000 --start-stage 7
 """
 
 from __future__ import annotations
@@ -94,9 +90,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--offline-grad-steps", type=int, default=0, help="Initial offline gradient steps before starting online rollouts")
     parser.add_argument("--eval-episodes", type=int, default=None, help="Override deterministic eval episodes per stage")
     parser.add_argument("--eval-freq", type=int, default=None, help="Override periodic evaluation step frequency")
-    parser.add_argument("--bc-coef", type=float, default=None, help="Override H-JEPA TD3+BC policy anchoring weight")
-    parser.add_argument("--cql-coef", type=float, default=None, help="Override H-JEPA CQL-lite OOD Q penalty weight")
-    parser.add_argument("--wm-pretrain-steps", type=int, default=None, help="Override H-JEPA WM-only warm-up grad steps")
+    parser.add_argument(
+        "--freeze-wm",
+        action="store_true",
+        default=None,
+        help="Freeze pretrained LeWM world-model weights during RL fine-tuning",
+    )
+    parser.add_argument(
+        "--jepa-aux-coef",
+        type=float,
+        default=None,
+        help="Override auxiliary JEPA loss weight in lewm_rl_modelfree",
+    )
     return parser.parse_args()
 
 
@@ -118,12 +123,10 @@ def main() -> None:
         cfg.setdefault("evaluation", {})["n_eval_episodes"] = int(args.eval_episodes)
     if args.eval_freq is not None:
         cfg.setdefault("evaluation", {})["eval_freq"] = int(args.eval_freq)
-    if args.bc_coef is not None:
-        cfg.setdefault("algorithm", {})["bc_coef"] = float(args.bc_coef)
-    if args.cql_coef is not None:
-        cfg.setdefault("algorithm", {})["cql_coef"] = float(args.cql_coef)
-    if args.wm_pretrain_steps is not None:
-        cfg.setdefault("algorithm", {})["wm_pretrain_steps"] = int(args.wm_pretrain_steps)
+    if args.freeze_wm is not None:
+        cfg.setdefault("algorithm", {})["freeze_wm"] = bool(args.freeze_wm)
+    if args.jepa_aux_coef is not None:
+        cfg.setdefault("algorithm", {})["jepa_aux_coef"] = float(args.jepa_aux_coef)
     exp_name = args.exp_name or args.algo
 
     run_training(

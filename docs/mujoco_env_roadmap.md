@@ -14,13 +14,15 @@ This document captures the implemented interface contract and physical modeling 
   * `stage_thresholds: dict[int, float]`
   * `replay_previous_ratio: float`
   * `sensor_noise: bool` (enables LiDAR/camera/mask/state noise + floor friction jitter during training; `False` by default for deterministic evaluation)
+  * `terminate_on_collision: bool` (default `True`; can be toggled `False` via `set_terminate_on_collision` for exploratory non-terminating wall-contact physics data)
 * **Methods & Attributes:**
   * `env.unwrapped.stage -> int`: active curriculum stage for the current episode (`env.get_attr("stage")` in `SyncVectorEnv` / `AsyncVectorEnv`).
   * `env.unwrapped.set_unlocked_stage(unlocked_stage: int) -> None`: called via `env.call("set_unlocked_stage", ...)` upon curriculum graduation or stage-locked dataset collection.
   * `env.unwrapped.set_sensor_noise(enabled: bool) -> None`: called via `env.call("set_sensor_noise", ...)` to toggle sensory/friction randomization across dataset collection blocks without respawning MuJoCo workers.
+  * `env.unwrapped.set_terminate_on_collision(enabled: bool) -> None`: toggles collision episode termination for multi-step wall-blocking world-model trajectories.
   * `env.reset(seed=..., options={"stage": stg, ...})`: supports deterministic stage selection plus optional `force_front_spawn` (visibility only), `force_lost_spawn`, and `disable_target_perturbations`.
 * **Observation & Action Spaces:**
-  * `observation_space`: `Box(low=-1.0, high=1.0, shape=(490,), dtype=np.float32)` (`[0, 1]` for `[0:488]` camera depth + RGB target mask + 2D LiDAR, `[-1, 1]` for `[488:490]` proprioception `[v_norm, steer_norm]`).
+  * `observation_space`: `Box(low=-1.0, high=1.0, shape=(400,), dtype=np.float32)` (`[0, 1]` for `[0:398]` camera depth + RGB target mask + `270°` 2D LiDAR, `[-1, 1]` for `[398:400]` proprioception `[v_norm, steer_norm]`).
   * `action_space`: `Box(low=[v_min, -max_steering_angle], high=[v_max, max_steering_angle], shape=(2,), dtype=np.float32)`.
 * **`info` Dict Keys:** `stage`, `unlocked_stage`, `target_dist`, `target_bearing`, `target_in_fov`, `min_lidar`, `collision`.
 
@@ -32,7 +34,7 @@ This document captures the implemented interface contract and physical modeling 
 * **Steering Hinge Clearance:** Front wheel steering hinges allow `±0.75 rad` (`~43°`) so the inner wheel reaches `41.84°` at `R_min = 0.485 m` without hitting joint limits or chassis corners.
 * **Sensor Sites & Ray Ordering (`mujoco.mj_multiRay`):**
   * **Front Camera (`64` depth + `64` RGB mask rays):** Mounted at `(0.15, 0.00, 0.25) m`, `85°` HFOV, ordered **right-to-left** (`-42.5°` to `+42.5°`), clipped and normalized to `[0.15, 5.00] m`. The RGB target mask fills the detected human horizontal span `[i0..i1]`.
-  * **Rear 2D LiDAR (`360` rays):** Mounted at `(-0.15, 0.00, 0.30) m` above the Level 3 top deck, `360°` CCW from `+X`, clipped and normalized to `[0.10, 3.00] m`.
+  * **Rear 2D LiDAR (`270` rays):** Mounted at `(-0.15, 0.00, 0.30) m` above the Level 3 top deck, `270°` (`-135°` to `+135°` centered on `+X`), clipped and normalized to `[0.10, 3.00] m`.
   * Floor sits in geom group `2` and robot collision geoms sit in group `1`; rays query group `0` (walls, obstacles, human walker) so beams never graze the floor or chassis.
 
 ---
@@ -48,4 +50,4 @@ This document captures the implemented interface contract and physical modeling 
 ## 4. Replay & Dataset Contract (`SequenceReplayBuffer` & `scripts/collect_data.py`)
 
 * Datasets are stored in sharded `float16` `.npz` directories (`manifest.json` + `shard_XXX.npz` + `dataset_report.json`) with lossless `next_obs` deduplication (`~126 MB` for `280k` transitions across 7 stages) and upcast transparently to `float32` on batch sampling.
-* `collect_data.py` enforces explicit `episode_done = True` boundaries at the end of every `(source, stage)` block so horizon-`20` H-JEPA sequences never stitch across stages or behavior policies.
+* `collect_data.py` enforces explicit `episode_done = True` boundaries at the end of every `(source, stage)` block so sampled sequences never stitch across stages or behavior policies.

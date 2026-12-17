@@ -94,11 +94,11 @@ lidar_2d:
   position_y: 0.00 m         # Y = 0.00 m (centered laterally)
   position_z: 0.30 m         # Z = 0.30 m from ground (+4 cm mast above Level 3 deck)
   orientation_rpy: [0.0, 0.0, 0.0] # Level horizontal plane
-  horizontal_fov: 360.0 deg  # Full 360 degrees horizontal scanning
+  horizontal_fov: 270.0 deg  # -135 deg to +135 deg centered on +X
   unobstructed_view: true    # Elevated at Z = 0.30 m, beams clear Level 3 deck (Z = 0.26 m)
   range_min: 0.10 m          # Minimum detection distance
   range_max: 3.00 m          # Maximum detection distance (3.0 meters)
-  samples_per_scan: 360      # 1 degree angular resolution
+  samples_per_scan: 270      # 1 degree angular resolution
   update_rate: 15 Hz         # 15 scans per second
 
 # ================================================================

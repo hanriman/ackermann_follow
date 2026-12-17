@@ -122,7 +122,7 @@ def run_training(
     offline_ratio: float | None = None,
     offline_grad_steps: int = 0,
 ) -> Path:
-    """Unified training loop for `gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, and `hjepa_tdmpc2`."""
+    """Unified training loop for `gru_ppo`, `lewm`, `lewm_rl_modelfree`, and `lewm_tdmpc2`."""
     algo_cfg = dict(cfg["algorithm"])
     eval_cfg = cfg.get("evaluation", {})
     curr_cfg = cfg.get("curriculum", {})
@@ -279,9 +279,9 @@ def run_training(
                 elapsed = max(1e-6, time.time() - start_time)
                 sps = int(global_step / elapsed)
                 extra_diag = ""
-                if "jepa_pred_lo" in losses and "jepa_pred_hi" in losses:
+                if "jepa_pred" in losses and "sigreg" in losses:
                     extra_diag = (
-                        f" | JEPA(lo/hi): {losses['jepa_pred_lo']:.3f}/{losses['jepa_pred_hi']:.3f}"
+                        f" | JEPA: {losses['jepa_pred']:.3f} | SIGReg: {losses['sigreg']:.3f}"
                     )
                 print(
                     f"Iter [{iteration:3d}/{num_iterations:3d}] | Step: {global_step:7,d} | "

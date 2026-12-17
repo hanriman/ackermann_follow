@@ -9,6 +9,13 @@ from scripts.train_ppo import _EnvFactory
 
 def test_robot_config_normalization_roundtrip():
     cfg = get_robot_config()
+    assert cfg.lidar_fov_deg == 270.0
+    assert cfg.lidar_samples == 270
+    assert cfg.obs_dim == 400
+    angles = cfg.lidar_angles_rad()
+    assert len(angles) == 270
+    assert np.isclose(angles[0], -0.75 * np.pi, atol=1e-6)
+    assert np.isclose(angles[-1], 0.75 * np.pi, atol=1e-6)
 
     cam_m = np.array([cfg.cam_range_min, 1.5, cfg.cam_range_max], dtype=np.float32)
     cam_norm = cfg.normalize_cam(cam_m)

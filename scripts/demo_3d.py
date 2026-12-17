@@ -9,7 +9,7 @@ Features:
       1. Auto Demo Show: Autonomous bipedal walker + trained AckBot across Stages 1..7.
       2. Human Game Control: Control the human target with WASD / Arrow keys (+ Shift sprint)
          with camera-relative steering and smooth wall sliding while AckBot tracks you!
-  - Live 3D sensor overlays (360-deg LiDAR hits, 85-deg camera FOV fan, 1.00m goal ring, trails),
+  - Live 3D sensor overlays (270-deg LiDAR hits, 85-deg camera FOV fan, 1.00m goal ring, trails),
     multiple camera presets (`C`), mouse orbit/pan/zoom, and Robot Front-Cam Picture-in-Picture (`P`).
   - Optional headless 3D MP4 demo video export (`--record outputs/video/demo_3d.mp4`).
 
@@ -431,13 +431,14 @@ def append_3d_overlays(
         w = 0.008 if is_target else 0.004
         _add_connector(scn, int(mujoco.mjtGeom.mjGEOM_LINE), w, cam_origin, end_pt, col)
 
-    # 3. 360-deg LiDAR obstacle hit points (sampled every 4 deg for crisp visuals)
+    # 3. 270-deg LiDAR obstacle hit points (sampled every 4 deg for crisp visuals)
     lidar_origin = np.array(env.data.site_xpos[env._lidar_site_id], dtype=np.float64)
+    lidar_angles = cfg.lidar_angles_rad()
     for idx in range(0, cfg.lidar_samples, 4):
         dist_i = float(lidar_dists[idx])
         if dist_i >= cfg.lidar_range_max - 0.05:
             continue
-        ang = ryaw + idx * (2.0 * math.pi / cfg.lidar_samples)
+        ang = ryaw + float(lidar_angles[idx])
         hit_pt = np.array(
             [lidar_origin[0] + dist_i * math.cos(ang), lidar_origin[1] + dist_i * math.sin(ang), lidar_origin[2]]
         )

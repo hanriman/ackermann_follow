@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Collect multi-quality, stage-balanced trajectory datasets into a sharded `SequenceReplayBuffer`
-directory (or single `.npz`) for offline / offline-to-online LeWM & H-JEPA + TD-MPC2 training.
+directory (or single `.npz`) for offline LeWM world-model pretraining & offline/O2O RL.
 
 Examples:
   # Full 280k mixed-quality 7-stage dataset from YAML config
@@ -224,7 +224,9 @@ def compute_dataset_report(
 
     total_transitions = int(flat_rew.size)
     total_episodes = int(np.sum(flat_dones))
-    total_collisions = int(np.sum(flat_terms))
+    flat_coll = flat_terms | (flat_rew <= -20.0)
+    total_collisions = int(np.sum(flat_coll))
+    total_terminated = int(np.sum(flat_terms))
     finite_obs = bool(np.isfinite(obs).all())
     finite_act = bool(np.isfinite(flat_act).all())
     finite_rew = bool(np.isfinite(flat_rew).all())
@@ -239,7 +241,8 @@ def compute_dataset_report(
         if n == 0:
             return {"transitions": 0}
         eps = int(np.sum(flat_dones[mask]))
-        cols = int(np.sum(flat_terms[mask]))
+        cols = int(np.sum(flat_coll[mask]))
+        terms = int(np.sum(flat_terms[mask]))
         r = flat_rew[mask]
         a = flat_act[mask]
         return {
@@ -247,6 +250,7 @@ def compute_dataset_report(
             "episodes": eps,
             "mean_episode_len": round(n / max(1, eps), 1),
             "collision_transitions": cols,
+            "terminated_transitions": terms,
             "collision_episode_rate": round(cols / max(1, eps), 4),
             "in_fov_rate": round(float(np.mean(flat_fov[mask])), 4),
             "reverse_action_rate": round(float(np.mean(a[:, 0] < -0.02)), 4),
@@ -269,6 +273,7 @@ def compute_dataset_report(
         "total_episodes": total_episodes,
         "mean_episode_len": round(total_transitions / max(1, total_episodes), 1),
         "collision_transitions": total_collisions,
+        "terminated_transitions": total_terminated,
         "collision_episode_rate": round(total_collisions / max(1, total_episodes), 4),
         "in_fov_rate": round(float(np.mean(flat_fov)), 4),
         "reverse_action_rate": round(float(np.mean(flat_act[:, 0] < -0.02)), 4),
@@ -417,9 +422,11 @@ def collect_dataset(cfg: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
                 else None
             )
 
+            term_on_coll = bool(src_cfg.get("terminate_on_collision", True))
             for noisy_flag, sub_steps in sub_blocks:
                 env.call("set_unlocked_stage", stg)
                 env.call("set_sensor_noise", noisy_flag)
+                env.call("set_terminate_on_collision", term_on_coll)
                 block_seed += 1
                 obs, _ = env.reset(seed=block_seed, options={"stage": stg})
                 state = agent.init_state(num_envs, device=device) if agent is not None else None
@@ -527,7 +534,7 @@ def collect_dataset(cfg: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Collect AckBot multi-quality, stage-balanced dataset for H-JEPA / LeWM / TD-MPC2"
+        description="Collect AckBot multi-quality, stage-balanced dataset for LeWM / TD-MPC2"
     )
     parser.add_argument("--config", type=str, default=None, help="Path to YAML collection config")
     parser.add_argument(

@@ -29,8 +29,8 @@ def _test_device() -> torch.device:
 
 def test_spatial_encoder_and_two_hot_roundtrip():
     device = _test_device()
-    enc = SpatialSensorEncoder(obs_dim=490, latent_dim=128).to(device)
-    obs = torch.rand((3, 5, 490), dtype=torch.float32, device=device)
+    enc = SpatialSensorEncoder(obs_dim=400, latent_dim=128).to(device)
+    obs = torch.rand((3, 5, 400), dtype=torch.float32, device=device)
     z = enc(obs)
     assert z.shape == (3, 5, 128)
     assert torch.isfinite(z).all()
@@ -48,19 +48,19 @@ def test_spatial_encoder_and_two_hot_roundtrip():
 
 
 def test_sequence_replay_buffer_boundary_mask_and_io(tmp_path):
-    buf = SequenceReplayBuffer(capacity=40, obs_dim=490, act_dim=2, num_envs=2, device="cpu")
+    buf = SequenceReplayBuffer(capacity=40, obs_dim=400, act_dim=2, num_envs=2, device="cpu")
     for t in range(12):
-        obs = np.full((2, 490), float(t), dtype=np.float32)
+        obs = np.full((2, 400), float(t), dtype=np.float32)
         act = np.full((2, 2), 0.2, dtype=np.float32)
         rew = np.ones(2, dtype=np.float32)
-        next_obs = np.full((2, 490), float(t + 1), dtype=np.float32)
+        next_obs = np.full((2, 400), float(t + 1), dtype=np.float32)
         term = np.array([t == 4, False], dtype=np.float32)
         ep_done = np.array([t == 4, t == 7], dtype=np.float32)
         buf.add(obs, act, rew, next_obs, term, ep_done, stage=1)
 
     assert buf.can_sample(horizon=5)
     batch = buf.sample_sequences(batch_size=16, horizon=5, rng=np.random.default_rng(0))
-    assert batch["obs"].shape == (5, 16, 490)
+    assert batch["obs"].shape == (5, 16, 400)
     assert batch["valid_mask"].shape == (5, 16)
 
     # Whenever episode_dones[t] == 1.0, subsequent steps t+1..H-1 must have valid_mask == 0.0
@@ -88,9 +88,9 @@ def test_lewm_jepa_sigreg_and_mppi_planner():
     # Collapsed constant latents incur strictly larger SIGReg penalty than isotropic Gaussian latents
     assert loss_col > loss_iso
 
-    wm = LeWMJEPA(obs_dim=490, act_dim=2, latent_dim=64).to(device)
-    obs_seq = torch.rand((5, 8, 490), device=device)
-    next_obs_seq = torch.rand((5, 8, 490), device=device)
+    wm = LeWMJEPA(obs_dim=400, act_dim=2, latent_dim=64).to(device)
+    obs_seq = torch.rand((5, 8, 400), device=device)
+    next_obs_seq = torch.rand((5, 8, 400), device=device)
     act_norm = torch.rand((5, 8, 2), device=device) * 2.0 - 1.0
     valid_mask = torch.ones((5, 8), device=device)
 
@@ -124,13 +124,13 @@ def test_all_registered_algos_act_update_checkpoint_and_eval(tmp_path):
     cfg = get_robot_config()
 
     # Build a tiny sequence replay buffer for off-policy / WM updates
-    replay = SequenceReplayBuffer(capacity=64, obs_dim=490, act_dim=2, num_envs=2, device=device)
+    replay = SequenceReplayBuffer(capacity=64, obs_dim=400, act_dim=2, num_envs=2, device=device)
     for _ in range(16):
         replay.add(
-            obs=np.random.rand(2, 490).astype(np.float32),
+            obs=np.random.rand(2, 400).astype(np.float32),
             action=np.array([[0.3, 0.1], [0.2, -0.1]], dtype=np.float32),
             reward=np.array([0.5, 0.4], dtype=np.float32),
-            next_obs=np.random.rand(2, 490).astype(np.float32),
+            next_obs=np.random.rand(2, 400).astype(np.float32),
             terminated=np.zeros(2, dtype=np.float32),
             episode_done=np.zeros(2, dtype=np.float32),
         )
@@ -146,11 +146,11 @@ def test_all_registered_algos_act_update_checkpoint_and_eval(tmp_path):
     env = gym.make("AckermannFollow-v0")
     try:
         for idx, (algo_name, algo_cfg) in enumerate(algo_cases):
-            agent = build_agent(algo_name, obs_dim=490, act_dim=2, algo_cfg=algo_cfg, robot_cfg=cfg).to(device)
+            agent = build_agent(algo_name, obs_dim=400, act_dim=2, algo_cfg=algo_cfg, robot_cfg=cfg).to(device)
             opt = torch.optim.Adam([p for p in agent.parameters() if p.requires_grad], lr=3e-4)
 
             state = agent.init_state(2, device=device)
-            dummy_obs = torch.rand((2, 490), dtype=torch.float32, device=device)
+            dummy_obs = torch.rand((2, 400), dtype=torch.float32, device=device)
             phys_act, next_state = agent.act(dummy_obs, state=state, deterministic=True)
             assert phys_act.shape == (2, 2)
             assert (phys_act[:, 0] >= -0.401).all() and (phys_act[:, 0] <= 0.801).all()
@@ -158,7 +158,7 @@ def test_all_registered_algos_act_update_checkpoint_and_eval(tmp_path):
             _ = agent.reset_state_mask(next_state, np.array([True, False]))
 
             if agent.training_mode == "on_policy":
-                rb = RolloutBuffer(buffer_size=8, obs_dim=490, act_dim=2, device=device, num_envs=2, gru_hidden_dim=64)
+                rb = RolloutBuffer(buffer_size=8, obs_dim=400, act_dim=2, device=device, num_envs=2, gru_hidden_dim=64)
                 hx = agent.init_state(2, device=device)
                 for _ in range(8):
                     act_t, logp_t, _, val_t, hx, raw_t = agent.get_action_and_value(
@@ -217,7 +217,7 @@ def test_curriculum_tracker_and_legacy_checkpoint_compat():
     assert graduated == [(1, 2)]
 
     # Verify YAML configs load cleanly for all registered algorithms
-    for algo in ("gru_ppo", "hjepa_gru_ppo", "lewm", "lewm_rl_modelfree", "lewm_tdmpc2", "hjepa_tdmpc2"):
+    for algo in ("gru_ppo", "lewm", "lewm_rl_modelfree", "lewm_tdmpc2"):
         combined = load_combined_config(algo, None, "configs/curriculum.yaml")
         assert combined["algo"] == algo
         assert "curriculum" in combined and "algorithm" in combined
@@ -227,5 +227,5 @@ def test_curriculum_tracker_and_legacy_checkpoint_compat():
     if legacy_ckpt.exists():
         agent, _ = load_agent(legacy_ckpt, device="cpu")
         state = agent.init_state(1, torch.device("cpu"))
-        act, _ = agent.act(torch.zeros((1, 490)), state=state, deterministic=True)
+        act, _ = agent.act(torch.zeros((1, 400)), state=state, deterministic=True)
         assert act.shape == (1, 2)

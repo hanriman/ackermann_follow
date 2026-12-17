@@ -127,8 +127,13 @@ class LeWMModelFreeAgent(BaseAgent):
         ckpt = torch.load(wm_ckpt_path, map_location=self.v_min.device, weights_only=False)
         sd = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
         wm_sd = {k[len("wm."):]: v for k, v in sd.items() if k.startswith("wm.")}
-        if wm_sd:
-            self.wm.load_state_dict(wm_sd, strict=False)
+        if not wm_sd:
+            raise ValueError(f"No `wm.*` world-model weights found in checkpoint: {wm_ckpt_path}")
+        inc = self.wm.load_state_dict(wm_sd, strict=False)
+        print(
+            f"    Loaded {len(wm_sd)} world-model keys "
+            f"(missing={len(inc.missing_keys)}, unexpected={len(inc.unexpected_keys)})"
+        )
 
     def init_state(self, batch_size: int = 1, device: torch.device | None = None) -> torch.Tensor:
         if device is None:

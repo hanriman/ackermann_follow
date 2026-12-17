@@ -4,7 +4,18 @@ Reverse-chronological record (**latest at the top**) of all architectural design
 
 ---
 
-## Current Best Benchmarks (`1.00 m` Follow Goal, Held-Out `seed=5000`, 7 Stages × 10 Episodes = 70 Episodes)
+## 2026-12-17 — Clean `270°` LiDAR (`400-D`) Reset, Non-Terminating Wall-Contact Pretraining, & H-JEPA Removal
+
+- **Motivation:** Following supervisor feedback (`360°` rear LiDAR leaks behind-car target bearing instead of testing genuine POMDP memory/recovery) and the post-fix M4 Pro results below (where flat `lewm_rl_modelfree` decisively beat both `gru_ppo` and `hjepa_gru_ppo` on Target-Lost Recovery at `3.3%` Coll), we reset all prior `360°`/`490-D` artifacts for a clean `270°` benchmark focused on **`gru_ppo` vs. Online `lewm_rl_modelfree` vs. Pretrained `lewm` (`--warm-start-wm`)**.
+- **Design & Engineering Changes:**
+  - **`270°` Planar LiDAR (`400-D` Contract):** Changed `configs/robot_params.yaml`, `spec.txt`, and `RobotConfig` to `fov_deg: 270.0`, `samples: 270` (`[-135°, +135°]` centered on `+X`, leaving a `90°` rear blind zone), shrinking obs to `400-D` (`64` depth + `64` mask + `270` LiDAR + `2` state).
+  - **Non-Circular Encoder & Edge-Safe Noise:** Updated `SpatialSensorEncoder` (`encoders.py`) to use standard zero-padded `Conv1d` + `F.adaptive_max_pool1d(8)` for `< 360°` arcs (never wrapping `-135°` into `+135°`), and updated `_get_obs()` yaw-roll jitter to pad vacated edge rays with `lidar_range_max` instead of wrapping.
+  - **Non-Terminating Wall-Contact Physics for `lewm` Pretraining:** Added `terminate_on_collision: bool = True` on `MuJoCoAckermannFollowEnv` + `set_terminate_on_collision()`, wired into `scripts/collect_data.py` and `configs/data_collection.yaml` (`exploratory_wall_physics`, `15%` weight, `terminate_on_collision: false`) so `lewm` learns multi-step rigid-wall contact invariance (*forward command against wall keeps car blocked without penetration*), while RL arms still terminate on collision.
+  - **Codebase Streamlining & Pretraining Plumbing:** Removed `hjepa*` modules/configs/planner (`hjepa.py`, `hjepa_gru_ppo.py`, `hjepa_tdmpc2.py`, `HierarchicalMPPIPlanner`), added `stage_balanced: true` for offline `lewm` pretraining (`configs/algos/lewm.yaml`), strict-validated `load_world_model_weights()`, and added `--freeze-wm` / `--jepa-aux-coef` CLI overrides to `scripts/train.py`.
+
+---
+
+## Current Best Benchmarks (`360°` / `1.00 m` Legacy Archive, Held-Out `seed=5000`, 7 Stages × 10 Episodes = 70 Episodes)
 
 Post-fix (`eb1cae9`) controlled runs trained sequentially on Apple M4 Pro (`24 GB` RAM, `seed=42`) and evaluated on disjoint held-out `seed=5000` (`episodes=10` per stage). All `outputs/` artifacts from pre-fix runs were wiped prior to these runs.
 

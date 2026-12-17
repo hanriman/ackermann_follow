@@ -181,8 +181,9 @@ class TopDownRenderer:
         lx_w = rx - 0.15 * math.cos(ryaw)
         ly_w = ry - 0.15 * math.sin(ryaw)
         lp = to_px(lx_w, ly_w)
+        lidar_angles = cfg.lidar_angles_rad()
         for i in range(0, cfg.lidar_samples, 3):
-            ang = ryaw + i * (2.0 * math.pi / cfg.lidar_samples)
+            ang = ryaw + float(lidar_angles[i])
             dist_i = float(lidar_dists[i])
             ex, ey = to_px(lx_w + dist_i * math.cos(ang), ly_w + dist_i * math.sin(ang))
             col = (240, 120, 40, 110) if dist_i < cfg.lidar_range_max - 0.05 else (140, 180, 230, 45)

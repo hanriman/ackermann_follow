@@ -205,13 +205,16 @@ class LeWMAgent(BaseAgent):
         horizon = int(algo_cfg.get("horizon", 6))
         grad_steps = int(algo_cfg.get("grad_steps_per_iter", 8))
         max_grad_norm = float(algo_cfg.get("max_grad_norm", 10.0))
+        stage_balanced = bool(algo_cfg.get("stage_balanced", False))
 
         if not replay.can_sample(horizon):
             return {"loss_pi": 0.0, "loss_v": 0.0, "entropy": 0.0}
 
         agg: dict[str, list[float]] = {}
         for _ in range(grad_steps):
-            batch = replay.sample_sequences(batch_size=batch_size, horizon=horizon)
+            batch = replay.sample_sequences(
+                batch_size=batch_size, horizon=horizon, stage_balanced=stage_balanced
+            )
             loss, metrics = self.compute_loss(batch)
             if not torch.isfinite(loss):
                 continue

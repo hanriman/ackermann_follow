@@ -47,10 +47,10 @@ lidar_2d:
   pos_x: -0.15         # meters (rear axle center)
   pos_y: 0.00          # meters (centered)
   pos_z: 0.30          # meters from ground (elevated 4 cm above Level 3 deck)
-  fov_deg: 360.0
+  fov_deg: 270.0       # -135 deg to +135 deg centered on +X (90 deg rear blind zone)
   range_min: 0.10
   range_max: 3.00
-  samples: 360
+  samples: 270
   update_rate_hz: 15
 
 following:

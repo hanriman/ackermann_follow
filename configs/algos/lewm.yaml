@@ -9,6 +9,7 @@ algorithm:
   batch_size: 64
   horizon: 6
   grad_steps_per_iter: 16
+  stage_balanced: true
   latent_dim: 128
   predictor_hidden: 256
   ema_tau: 0.99

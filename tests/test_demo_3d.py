@@ -73,7 +73,7 @@ def test_human_game_controller_and_step_with_wall_sliding():
                 boxes=boxes,
             )
             assert not terminated
-            assert obs.shape == (490,)
+            assert obs.shape == (400,)
             assert base.observation_space.contains(obs)
             # Human must stay clear of the y=1.20 inner corridor wall face
             assert abs(base.target.y) <= 1.05

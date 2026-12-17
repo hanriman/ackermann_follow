@@ -36,6 +36,7 @@ class _EnvFactory:
         replay_previous_ratio: float,
         worker_threads: int | None = None,
         sensor_noise: bool = True,
+        terminate_on_collision: bool = True,
     ) -> None:
         self.auto_curriculum = auto_curriculum
         self.start_stage = start_stage
@@ -44,6 +45,7 @@ class _EnvFactory:
         self.replay_previous_ratio = replay_previous_ratio
         self.worker_threads = worker_threads
         self.sensor_noise = sensor_noise
+        self.terminate_on_collision = terminate_on_collision
 
     def __call__(self):
         if self.worker_threads is not None:
@@ -56,6 +58,7 @@ class _EnvFactory:
             stage_thresholds=self.stage_thresholds,
             replay_previous_ratio=self.replay_previous_ratio,
             sensor_noise=self.sensor_noise,
+            terminate_on_collision=self.terminate_on_collision,
         )
         return _VectorSafeInfoWrapper(base_env)
 
@@ -69,6 +72,7 @@ def build_vec_env(
     stage_thresholds: dict[int, float] | None = None,
     replay_previous_ratio: float = 0.45,
     sensor_noise: bool = True,
+    terminate_on_collision: bool = True,
 ) -> gym.vector.VectorEnv:
     """Create a SyncVectorEnv or spawn-safe AsyncVectorEnv for training."""
     thresholds = stage_thresholds or {
@@ -90,6 +94,7 @@ def build_vec_env(
             replay_previous_ratio=replay_previous_ratio,
             worker_threads=worker_threads,
             sensor_noise=sensor_noise,
+            terminate_on_collision=terminate_on_collision,
         )
         for _ in range(num_envs)
     ]

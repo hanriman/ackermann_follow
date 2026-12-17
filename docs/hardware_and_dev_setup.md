@@ -29,42 +29,49 @@ Syncing via Git keeps code, `configs/*.yaml`, `docs/*.md`, and `uv.lock` aligned
 ### A. Linux VM (6 CPU Cores, ~11 GB RAM, Headless)
 
 * **Device:** `cpu` (automatically chosen by `select_device("auto")`).
-* **Parallel Envs (`--num-envs`):** Use `6` with `--vec-env async --torch-threads 2` for `gru_ppo`, data collection, and online `hjepa_tdmpc2`.
+* **Parallel Envs (`--num-envs`):** Use `6` on Linux VM (and `8` on Apple M4 Pro) with `--vec-env async --torch-threads 2` for `gru_ppo`, `lewm_rl_modelfree`, and data collection.
 * **Measured VM Throughput & Memory Footprint:**
-  * **Multi-Quality Data Collection (`280k` steps, `float16` sharded):** `~285–585 SPS` (`~10–15 min` total), **`~126 MB`** on disk (`~550 MB` RAM when loaded).
-  * **Recurrent `gru_ppo` Training (`6` async envs):** `~155–230 SPS`, `~1.5–2.5 GB` RSS (`307k` fine-tune in `~30 min`).
-  * **Offline `hjepa_tdmpc2` Pretraining (`B=64, H=20`):** `~77–204 SPS` (`~0.31 s/grad step`, `4,800` grad steps + 4 evals in `~115 min`, `~1.5 GB` RSS).
-  * **Offline-to-Online `hjepa_tdmpc2` (`6` async envs, `64×2` rollout MPPI):** `~13–15 SPS` (`123k` online steps in `~160 min`, `~3 GB` RSS).
-* **CPU Eval Tip:** Periodic 7-stage MPPI evaluation runs `~40 s/episode` on CPU (`128 × 3` MPPI). Use `--eval-episodes 1 --eval-freq 115200` during offline runs and `--eval-freq 40960` during online runs so evaluation doesn't dominate wall-clock time.
+  * **Multi-Quality Data Collection (`280k` steps, `float16` sharded):** `~285–585 SPS` (`~10–15 min` total), **`~105–126 MB`** on disk.
+  * **Recurrent `gru_ppo` / `lewm_rl_modelfree` (`6` async envs, `2.4M` steps):** `~140–195 SPS`, `~1.5–2.5 GB` RSS (`~3.4–4.7 hr` on Linux VM, `~25–29 min` on Apple M4 Pro).
+* **CPU Eval Tip:** For fast check-ins, use `--eval-episodes 3 --eval-freq 73728` during online PPO runs and `--eval-episodes 1 --eval-freq 100000` during offline `lewm` MPPI pretraining.
 * **Headless MuJoCo:** `mujoco.mj_multiRay` runs purely on CPU geometry and requires no OpenGL context. `scripts/record_video.py` (`--backend auto`) and `scripts/record_custom_scenarios.py` fall back to the PIL top-down renderer automatically when headless.
 
-Example VM commands:
+Example 3-Arm + Pretrained LeWM commands (`270°` LiDAR, `1.00 m` goal):
 ```bash
-# 1. Collect 280k mixed-quality 1.00m dataset (~126 MB)
+# Arm 1: Baseline gru_ppo (from scratch, 2.4M steps)
+uv run python scripts/train.py \
+  --algo gru_ppo --start-stage 1 --total-steps 2400000 \
+  --num-envs 6 --vec-env async --torch-threads 2 --device cpu \
+  --eval-freq 73728 --eval-episodes 3 --seed 42 --exp-name vm_270_gru_ppo_s42
+
+# Arm 2: Online LeWM + GRU-PPO (from scratch, 2.4M steps)
+uv run python scripts/train.py \
+  --algo lewm_rl_modelfree --start-stage 1 --total-steps 2400000 \
+  --num-envs 6 --vec-env async --torch-threads 2 --device cpu \
+  --eval-freq 73728 --eval-episodes 3 --seed 42 --exp-name vm_270_lewm_ppo_s42
+
+# Collect 280k mixed-quality 270-deg dataset (update configs/data_collection.yaml with Arm 1 run)
 uv run python scripts/collect_data.py --config configs/data_collection.yaml
 
-# 2. Offline pretrain H-JEPA + TD-MPC2 (stabilized with AWR-TD3+BC + CQL-lite)
+# Pretrain LeWM world model offline on dataset (use --device mps on M4 Pro, --device cpu on VM)
 uv run python scripts/train.py \
-  --algo hjepa_tdmpc2 \
-  --dataset outputs/datasets/ackbot_7stage_1m_mixed_280k \
-  --bc-coef 0.50 --cql-coef 0.05 \
-  --start-stage 7 --total-steps 460800 \
-  --eval-freq 115200 --eval-episodes 1 \
-  --exp-name vm_hjepa_1m_offline --device cpu
+  --algo lewm \
+  --dataset outputs/datasets/ackbot_7stage_1m_270_mixed_280k \
+  --start-stage 7 --total-steps 400000 \
+  --eval-freq 100000 --eval-episodes 1 \
+  --exp-name vm_270_lewm_pretrain --device cpu
 
-# 3. Offline-to-online fine-tuning (50/50 mixed replay)
+# Arm 3: Pretrained LeWM -> PPO fine-tuning (add --freeze-wm to ablate frozen encoder)
 uv run python scripts/train.py \
-  --algo hjepa_tdmpc2 \
-  --warm-start outputs/experiments/<offline_run>/checkpoints/best_model.pt \
-  --preload-dataset outputs/datasets/ackbot_7stage_1m_mixed_280k \
-  --offline-ratio 0.50 --wm-pretrain-steps 0 --bc-coef 0.25 --cql-coef 0.0 \
-  --start-stage 7 --num-envs 6 --vec-env async --torch-threads 2 \
-  --total-steps 122880 --eval-freq 40960 --eval-episodes 1 \
-  --exp-name vm_hjepa_1m_o2o --device cpu
+  --algo lewm_rl_modelfree \
+  --warm-start-wm outputs/experiments/<lewm_pretrain>/checkpoints/latest_model.pt \
+  --start-stage 1 --total-steps 2400000 \
+  --num-envs 6 --vec-env async --torch-threads 2 --device cpu \
+  --eval-freq 73728 --eval-episodes 3 --seed 42 --exp-name vm_270_lewm_pretrained_ppo_s42
 
-# 4. Benchmark all 7 stages (both Policy Prior and Hierarchical MPPI)
-uv run python scripts/eval_policy.py --checkpoint <best_model.pt> --all-stages --episodes 3 --no-planner --device cpu
-uv run python scripts/eval_policy.py --checkpoint <best_model.pt> --all-stages --episodes 3 --device cpu
+# Standardized held-out comparison across all completed runs
+uv run python scripts/compare_runs.py \
+  --runs outputs/experiments/exp_* --checkpoints best_model.pt latest_model.pt --episodes 10 --device cpu
 ```
 
 ---

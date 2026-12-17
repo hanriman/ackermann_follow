@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Deterministic Evaluation & Interactive MuJoCo Viewer for ANY AckBot Checkpoint
-(`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`, `hjepa_gru_ppo`).
+(`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`).
 
 Headless benchmark across all 7 stages:
     uv run python scripts/eval_policy.py --checkpoint outputs/experiments/.../checkpoints/best_model.pt --all-stages --episodes 5

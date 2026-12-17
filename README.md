@@ -1,6 +1,6 @@
 # Ackermann Follow (MuJoCo)
 
-Clean MuJoCo-native workspace for 4-wheel Ackermann target following (`1.00 m` goal distance) with modular RL & World-Model algorithms (`gru_ppo`, `hjepa_gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`, `hjepa_tdmpc2`) over a `490-D` sensor input (`64` front camera depth rays + `64` RGB-D target-detection mask rays + `360` planar LiDAR rays + `2` proprioception states).
+Clean MuJoCo-native workspace for 4-wheel Ackermann target following (`1.00 m` goal distance) with modular RL & World-Model algorithms (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`) over a `400-D` sensor input (`64` front camera depth rays + `64` RGB-D target-detection mask rays + `270` planar `270°` LiDAR rays + `2` proprioception states).
 
 ## Directory Structure
 
@@ -9,23 +9,23 @@ ackermann_follow/
 ├── spec.txt                        # Canonical physical & sensor specifications
 ├── docs/
 │   ├── experiment_log.md           # Chronological log of designs, bugs, fixes & benchmarks (latest first)
-│   ├── architecture.md             # 490-D contract, SpatialSensorEncoder, PPO, LeWM & H-JEPA + TD-MPC2
+│   ├── architecture.md             # 400-D contract, SpatialSensorEncoder, PPO & LeWM JEPA architecture
 │   ├── hardware_and_dev_setup.md   # Linux VM (6c/11GB) & MacBook Pro M4 Pro (24GB) guide + throughput
 │   └── mujoco_env_roadmap.md       # Interface contract, MJCF & 7-stage reward/replay spec
 ├── configs/
 │   ├── robot_params.yaml           # Chassis, Ackermann steering, camera, LiDAR & 1.00m goal distance
 │   ├── curriculum.yaml             # Shared 7-stage curriculum thresholds & replay ratio
-│   ├── data_collection.yaml        # Multi-quality 4-tier 280k 7-stage dataset collection config
+│   ├── data_collection.yaml        # Multi-quality 4-tier 280k dataset config (incl. wall-contact physics)
 │   ├── ppo_follow.yaml             # Legacy PPO config (still supported by train_ppo.py)
-│   └── algos/                      # Per-algorithm configs (gru_ppo, hjepa_gru_ppo, lewm, lewm_rl_modelfree, lewm_tdmpc2, hjepa_tdmpc2)
+│   └── algos/                      # Per-algorithm configs (gru_ppo, lewm, lewm_rl_modelfree, lewm_tdmpc2)
 ├── ackermann_follow/
 │   ├── config.py                   # RobotConfig, CPU thread guard & select_device()
 │   ├── assets/ackbot.xml           # MuJoCo MJCF model (AckBot, human walker, 7-stage arenas)
 │   ├── envs/                       # AckermannFollow-v0 & BipedalHumanTarget
-│   ├── models/                     # SpatialSensorEncoder, heads, & world_models/(lewm_jepa.py, hjepa.py)
-│   ├── planners/                   # Batched MPPI & dual-budget HierarchicalMPPIPlanner
+│   ├── models/                     # SpatialSensorEncoder, heads, & world_models/lewm_jepa.py
+│   ├── planners/                   # Batched MPPIPlanner in JEPA latent space
 │   ├── buffers/                    # RolloutBuffer, sharded float16 SequenceReplayBuffer & MixedReplaySampler
-│   ├── algos/                      # BaseAgent, registry, gru_ppo, hjepa_gru_ppo, lewm, lewm_rl_modelfree, lewm_tdmpc2, hjepa_tdmpc2
+│   ├── algos/                      # BaseAgent, registry, gru_ppo, lewm, lewm_rl_modelfree, lewm_tdmpc2
 │   ├── engine/                     # Shared vec_env, curriculum, runner (on/off-policy/offline/O2O), evaluator, logging
 │   └── ppo/                        # Backward-compatible ActorCritic & RolloutBuffer shims
 ├── scripts/
@@ -43,7 +43,7 @@ ackermann_follow/
     ├── test_env.py                 # MuJoCo MJCF, ray ordering, Ackermann & AsyncVectorEnv tests
     ├── test_demo_3d.py             # 3D demo, human WASD wall sliding & live recording tests
     ├── test_modular_algos.py       # Encoders, SequenceReplay, LeWM-JEPA, MPPI & multi-algo tests
-    └── test_hjepa_and_data.py      # Sharded float16 replay, H-JEPA, conservatism, Hierarchical MPPI & O2O tests
+    └── test_data_and_pretrain_lewm.py  # Sharded float16 replay, wall-contact collection, offline LeWM & warm-start PPO tests
 ```
 
 ## 7-Stage Curriculum
@@ -71,33 +71,30 @@ uv sync --extra dev
 uv run --extra dev pytest tests/ -v
 uv run --extra dev ruff check ackermann_follow scripts tests
 
-# Train with unified multi-algorithm runner
-uv run python scripts/train.py --algo gru_ppo --exp-name m4_ppo --device auto --vec-env async --num-envs 8
-uv run python scripts/train.py --algo hjepa_gru_ppo --exp-name m4_hjepa_ppo --device auto --vec-env async --num-envs 6
-uv run python scripts/train.py --algo lewm --exp-name m4_lewm --device auto
-uv run python scripts/train.py --algo lewm_rl_modelfree --exp-name m4_lewm_ppo --device auto
-uv run python scripts/train.py --algo lewm_tdmpc2 --exp-name m4_tdmpc2 --device auto
-uv run python scripts/train.py --algo hjepa_tdmpc2 --exp-name m4_hjepa_tdmpc2 --device auto
+# Arm 1: Baseline GRU-PPO (from scratch, 270° LiDAR, 1.00 m goal)
+uv run python scripts/train.py --algo gru_ppo --exp-name m4_270_gru_ppo --device auto --vec-env async --num-envs 8
 
-# Collect stage-balanced, mixed-quality 7-stage dataset (sharded float16 + dataset_report.json)
+# Arm 2: Online LeWM + GRU-PPO (from scratch)
+uv run python scripts/train.py --algo lewm_rl_modelfree --exp-name m4_270_lewm_ppo --device auto --vec-env async --num-envs 8
+
+# Collect stage-balanced, mixed-quality 7-stage dataset (with non-terminating exploratory wall contact)
 uv run python scripts/collect_data.py --config configs/data_collection.yaml --preset smoke
 uv run python scripts/collect_data.py --config configs/data_collection.yaml
 
-# Offline pretrain & offline-to-online fine-tune H-JEPA + TD-MPC2 (1.00 m goal)
+# Arm 3: Pretrain LeWM offline -> warm-start PPO (fine-tuned or --freeze-wm)
 uv run python scripts/train.py \
-  --algo hjepa_tdmpc2 \
-  --dataset outputs/datasets/ackbot_7stage_1m_mixed_280k \
-  --bc-coef 0.50 --cql-coef 0.05 \
-  --start-stage 7 --total-steps 460800 --eval-freq 115200 --eval-episodes 1 \
-  --exp-name hjepa_1m_offline --device auto
+  --algo lewm \
+  --dataset outputs/datasets/ackbot_7stage_1m_270_mixed_280k \
+  --start-stage 7 --total-steps 400000 --eval-freq 100000 --eval-episodes 1 \
+  --exp-name m4_270_lewm_pretrain --device auto
 
 uv run python scripts/train.py \
-  --algo hjepa_tdmpc2 \
-  --warm-start outputs/experiments/<offline_run>/checkpoints/best_model.pt \
-  --preload-dataset outputs/datasets/ackbot_7stage_1m_mixed_280k \
-  --offline-ratio 0.50 --wm-pretrain-steps 0 --bc-coef 0.25 --cql-coef 0.0 \
-  --start-stage 7 --vec-env async --num-envs 6 --eval-episodes 1 \
-  --exp-name hjepa_1m_o2o --device auto
+  --algo lewm_rl_modelfree \
+  --warm-start-wm outputs/experiments/<lewm_pretrain>/checkpoints/latest_model.pt \
+  --exp-name m4_270_lewm_pretrained_ppo --device auto --vec-env async --num-envs 8
+
+# Optional TD-MPC2 (Flat LeWM + MPPI)
+uv run python scripts/train.py --algo lewm_tdmpc2 --exp-name m4_270_tdmpc2 --device auto
 
 # Evaluate all 7 stages on held-out seed=5000 (Mixed / Front-Only / Target-Lost / Noisy Sensors / --no-planner)
 uv run python scripts/eval_policy.py --checkpoint <path/to/best_model.pt> --all-stages --episodes 10

@@ -20,7 +20,7 @@ class RobotConfig:
     """
     Canonical physical, kinematic, and sensor specification for AckBot.
 
-    Observation Contract (490-D float32, values in [0, 1] / [-1, 1]):
+    Observation Contract (400-D float32, values in [0, 1] / [-1, 1]):
         - [0 : 64]    Front camera depth rays (64 samples), normalized to [0, 1]
                       between [cam_range_min, cam_range_max], ordered right-to-left
                       (-cam_fov_deg/2 to +cam_fov_deg/2 in REP 103 yaw, matching
@@ -28,10 +28,10 @@ class RobotConfig:
         - [64 : 128]  Front camera RGB target-detection mask (64 samples in {0.0, 1.0}),
                       aligned 1-to-1 with camera depth rays (1.0 on target bounding-box
                       columns, 0.0 on walls/pillars/background).
-        - [128 : 488] Planar 2D LiDAR rays (360 samples), normalized to [0, 1]
+        - [128 : 398] Planar 2D LiDAR rays (270 samples), normalized to [0, 1]
                       between [lidar_range_min, lidar_range_max], ordered
-                      counter-clockwise starting from +X (0 to 2*pi, 1 deg step).
-        - [488 : 490] Proprioceptive state [v_norm, steer_norm] in [-1, 1],
+                      right-to-left across [-135, +135] deg centered on +X (1 deg step).
+        - [398 : 400] Proprioceptive state [v_norm, steer_norm] in [-1, 1],
                       corresponding to physical [v, steer] via normalize_action().
     """
 
@@ -75,17 +75,25 @@ class RobotConfig:
     lidar_pos_x: float = -0.15
     lidar_pos_y: float = 0.00
     lidar_pos_z: float = 0.30
-    lidar_fov_deg: float = 360.0
+    lidar_fov_deg: float = 270.0
+    lidar_fov_rad: float = math.radians(270.0)
     lidar_range_min: float = 0.10
     lidar_range_max: float = 3.00
-    lidar_samples: int = 360
+    lidar_samples: int = 270
 
     # Observation & Action Dimensions
-    obs_dim: int = 64 + 64 + 360 + 2  # 490
+    obs_dim: int = 64 + 64 + 270 + 2  # 400
     act_dim: int = 2
 
     # Following Goal Target
     target_follow_distance: float = 1.00
+
+    def lidar_angles_rad(self) -> np.ndarray:
+        """Return local-frame yaw angles (rad) for each LiDAR ray."""
+        if self.lidar_fov_deg >= 359.5:
+            return np.linspace(0.0, 2.0 * math.pi, self.lidar_samples, endpoint=False, dtype=np.float64)
+        half = 0.5 * self.lidar_fov_rad
+        return np.linspace(-half, half, self.lidar_samples, dtype=np.float64)
 
     def denormalize_cam(self, cam_norm: np.ndarray) -> np.ndarray:
         """Denormalize [0, 1] camera depth back to meters."""
@@ -159,8 +167,9 @@ def _load_robot_config_cached(resolved_path: str | None) -> RobotConfig:
         following = data.get("following", {})
 
         cam_samples = int(camera.get("samples", 64))
-        lidar_samples = int(lidar.get("samples", 360))
+        lidar_samples = int(lidar.get("samples", 270))
         cam_fov_deg = float(camera.get("fov_h_deg", 85.0))
+        lidar_fov_deg = float(lidar.get("fov_deg", 270.0))
 
         return RobotConfig(
             chassis_length=float(chassis.get("length_x", 0.30)),
@@ -194,7 +203,8 @@ def _load_robot_config_cached(resolved_path: str | None) -> RobotConfig:
             lidar_pos_x=float(lidar.get("pos_x", -0.15)),
             lidar_pos_y=float(lidar.get("pos_y", 0.00)),
             lidar_pos_z=float(lidar.get("pos_z", 0.30)),
-            lidar_fov_deg=float(lidar.get("fov_deg", 360.0)),
+            lidar_fov_deg=lidar_fov_deg,
+            lidar_fov_rad=math.radians(lidar_fov_deg),
             lidar_range_min=float(lidar.get("range_min", 0.10)),
             lidar_range_max=float(lidar.get("range_max", 3.00)),
             lidar_samples=lidar_samples,

@@ -90,7 +90,7 @@ class LeWMJEPA(nn.Module):
         self.pred_decay = float(pred_decay)
         self.use_recurrent_belief = bool(use_recurrent_belief)
 
-        # Online encoder: SpatialSensorEncoder (490 -> 128) + linear latent projection
+        # Online encoder: SpatialSensorEncoder (obs_dim -> 128) + linear latent projection
         self.online_backbone = SpatialSensorEncoder(
             obs_dim=self.obs_dim,
             latent_dim=128,

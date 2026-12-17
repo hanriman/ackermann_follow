@@ -7,10 +7,10 @@ Compare multiple AckBot experiment runs side-by-side:
 
 Example:
   uv run python scripts/compare_runs.py \
-    --runs outputs/experiments/exp_*_clean_1m_gru_ppo_s42 \
-           outputs/experiments/exp_*_clean_1m_lewm_ppo_s42 \
-           outputs/experiments/exp_*_clean_1m_hjepa_gru_ppo_s42 \
-    --episodes 5 --device cpu
+    --runs outputs/experiments/exp_*_gru_ppo* \
+           outputs/experiments/exp_*_lewm_ppo* \
+           outputs/experiments/exp_*_lewm_pretrained_ppo* \
+    --episodes 10 --seed 5000 --device cpu
 """
 
 from __future__ import annotations

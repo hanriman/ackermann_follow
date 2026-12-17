@@ -38,11 +38,11 @@ class MuJoCoAckermannFollowEnv(gym.Env):
     """
     4-wheel Rear-Drive, Front-Ackermann target-following environment in MuJoCo.
 
-    Observation (`490-D` float32):
+    Observation (`400-D` float32):
         - `[0:64]`    Front depth camera rays (`85°` HFOV, right-to-left, normalized `[0, 1]`)
         - `[64:128]`  Front camera RGB target-detection mask (`{0.0, 1.0}`)
-        - `[128:488]` Planar 2D LiDAR rays (`360°`, CCW from `+X`, normalized `[0, 1]`)
-        - `[488:490]` Normalized proprioception `[v_norm, steer_norm]` in `[-1, 1]`
+        - `[128:398]` Planar 2D LiDAR rays (`270°`, `-135°` to `+135°` centered on `+X`, normalized `[0, 1]`)
+        - `[398:400]` Normalized proprioception `[v_norm, steer_norm]` in `[-1, 1]`
 
     Action (`2-D` float32):
         - `[v_cmd, steer_cmd]` in physical units (`m/s`, `rad`)
@@ -64,6 +64,7 @@ class MuJoCoAckermannFollowEnv(gym.Env):
         stage_thresholds: dict[int, float] | None = None,
         replay_previous_ratio: float = 0.45,
         sensor_noise: bool = False,
+        terminate_on_collision: bool = True,
     ) -> None:
         super().__init__()
         self.render_mode = render_mode
@@ -86,6 +87,7 @@ class MuJoCoAckermannFollowEnv(gym.Env):
         }
         self.replay_previous_ratio = float(replay_previous_ratio)
         self.sensor_noise = bool(sensor_noise)
+        self.terminate_on_collision = bool(terminate_on_collision)
 
         # Load MuJoCo model and data
         model_file = Path(xml_path) if xml_path is not None else DEFAULT_XML_PATH
@@ -93,7 +95,7 @@ class MuJoCoAckermannFollowEnv(gym.Env):
         self.data = mujoco.MjData(self.model)
         self.n_substeps = max(1, int(round(self.cfg.dt / float(self.model.opt.timestep))))
 
-        # Gymnasium spaces (64 cam depth + 64 cam target mask + 360 LiDAR + 2 state = 490)
+        # Gymnasium spaces (64 cam depth + 64 cam target mask + 270 LiDAR + 2 state = 400)
         obs_low = np.concatenate(
             [
                 np.zeros(
@@ -124,9 +126,7 @@ class MuJoCoAckermannFollowEnv(gym.Env):
         self._cam_local_vecs = np.stack(
             [np.cos(cam_angles), np.sin(cam_angles), np.zeros_like(cam_angles)], axis=-1
         )
-        lidar_angles = np.linspace(
-            0.0, 2.0 * math.pi, self.cfg.lidar_samples, endpoint=False, dtype=np.float64
-        )
+        lidar_angles = self.cfg.lidar_angles_rad()
         self._lidar_local_vecs = np.stack(
             [np.cos(lidar_angles), np.sin(lidar_angles), np.zeros_like(lidar_angles)], axis=-1
         )
@@ -242,6 +242,10 @@ class MuJoCoAckermannFollowEnv(gym.Env):
     def set_sensor_noise(self, enabled: bool) -> None:
         """Toggle training-time sensory & friction domain randomization on subsequent resets/steps."""
         self.sensor_noise = bool(enabled)
+
+    def set_terminate_on_collision(self, enabled: bool) -> None:
+        """Toggle whether wall/obstacle/human contact terminates the episode."""
+        self.terminate_on_collision = bool(enabled)
 
     def _apply_stage_geometry(self, stage: int) -> None:
         """Enable only the active stage's obstacle geoms (Stages 5 & 6 share dead-end walls)."""
@@ -561,7 +565,7 @@ class MuJoCoAckermannFollowEnv(gym.Env):
         return float(pos[0]), float(pos[1]), yaw, v_fwd, steer_center
 
     def _get_obs(self) -> tuple[np.ndarray, float]:
-        """Cast camera + LiDAR rays via mj_multiRay and build normalized 490-D observation."""
+        """Cast camera + LiDAR rays via mj_multiRay and build normalized 400-D observation."""
         cam_pnt = np.ascontiguousarray(self.data.site_xpos[self._cam_site_id], dtype=np.float64)
         cam_rot = self.data.site_xmat[self._cam_site_id].reshape(3, 3)
         cam_vecs = np.ascontiguousarray(self._cam_local_vecs @ cam_rot.T, dtype=np.float64).ravel()
@@ -662,7 +666,16 @@ class MuJoCoAckermannFollowEnv(gym.Env):
                 cam_mask = shifted
 
             if self._lidar_yaw_roll != 0:
-                lidar_meters = np.roll(lidar_meters, self._lidar_yaw_roll)
+                shift = self._lidar_yaw_roll
+                if self.cfg.lidar_fov_deg >= 359.5:
+                    lidar_meters = np.roll(lidar_meters, shift)
+                else:
+                    shifted = np.roll(lidar_meters, shift)
+                    if shift > 0:
+                        shifted[:shift] = self.cfg.lidar_range_max
+                    else:
+                        shifted[shift:] = self.cfg.lidar_range_max
+                    lidar_meters = shifted
             lidar_meters = lidar_meters + rng.normal(0.0, 0.020, size=lidar_meters.shape)
             lidar_drop = rng.random(lidar_meters.shape) < 0.03
             lidar_meters = np.where(lidar_drop, self.cfg.lidar_range_max, lidar_meters)
@@ -804,11 +817,13 @@ class MuJoCoAckermannFollowEnv(gym.Env):
         )
         collision = self._check_collision()
 
-        terminated = collision
+        terminated = collision if self.terminate_on_collision else False
         truncated = (not terminated) and (self._step_count >= self.max_steps)
 
         if collision:
             reward = -25.0
+            self._prev_dist_err = abs(dist - self.cfg.target_follow_distance)
+            self._prev_abs_bearing = abs(bearing)
         else:
             _, _, _, v_fwd, _ = self._get_robot_pose_and_vel()
             dist_err = abs(dist - self.cfg.target_follow_distance)

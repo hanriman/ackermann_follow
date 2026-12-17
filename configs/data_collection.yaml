@@ -1,9 +1,9 @@
-# Multi-Quality, Stage-Balanced Trajectory Collection Config (1.00 m Goal)
-# Update checkpoint paths after training clean 1.00 m scratch checkpoints.
-output_dir: "outputs/datasets/ackbot_7stage_1m_mixed_280k"
+# Multi-Quality, Stage-Balanced Trajectory Collection Config (270-deg LiDAR, 1.00 m Goal)
+# Update checkpoint paths after training the clean 270-deg `gru_ppo` baseline run.
+output_dir: "outputs/datasets/ackbot_7stage_1m_270_mixed_280k"
 total_steps: 280000          # 40,000 transitions per stage x 7 stages
 stages: [1, 2, 3, 4, 5, 6, 7]
-shard_size: 70000            # 4 compact float16 shards (~30 MB compressed each)
+shard_size: 70000            # 4 compact float16 shards
 obs_dtype: "float16"
 num_envs: 8
 vec_env: "async"
@@ -13,8 +13,9 @@ seed: 77
 sources:
   - name: "expert"
     kind: "checkpoint"
-    weight: 0.40
-    checkpoint: "outputs/experiments/exp_20261214_184305_mac_1m_gru_ppo_s42/checkpoints/best_model.pt"
+    weight: 0.35
+    terminate_on_collision: true
+    checkpoint: "outputs/experiments/<clean_270_gru_ppo_run>/checkpoints/best_model.pt"
     sensor_noise_prob: 0.50
     action_noise:
       type: "gaussian"
@@ -24,7 +25,8 @@ sources:
   - name: "noisy_expert"
     kind: "checkpoint"
     weight: 0.30
-    checkpoint: "outputs/experiments/exp_20261214_184305_mac_1m_gru_ppo_s42/checkpoints/best_model.pt"
+    terminate_on_collision: true
+    checkpoint: "outputs/experiments/<clean_270_gru_ppo_run>/checkpoints/best_model.pt"
     sensor_noise_prob: 1.00
     action_noise:
       type: "ou_burst"
@@ -38,10 +40,11 @@ sources:
   - name: "mid_checkpoints"
     kind: "checkpoint_pool"
     weight: 0.20
+    terminate_on_collision: true
     checkpoints:
-      - "outputs/experiments/exp_20261214_184305_mac_1m_gru_ppo_s42/checkpoints/graduated_stage_1.pt"
-      - "outputs/experiments/exp_20261214_184305_mac_1m_gru_ppo_s42/checkpoints/graduated_stage_3.pt"
-      - "outputs/experiments/exp_20261214_184305_mac_1m_gru_ppo_s42/checkpoints/graduated_stage_5.pt"
+      - "outputs/experiments/<clean_270_gru_ppo_run>/checkpoints/graduated_stage_1.pt"
+      - "outputs/experiments/<clean_270_gru_ppo_run>/checkpoints/graduated_stage_3.pt"
+      - "outputs/experiments/<clean_270_gru_ppo_run>/checkpoints/graduated_stage_5.pt"
     sensor_noise_prob: 0.50
     action_noise:
       type: "ou"
@@ -49,10 +52,11 @@ sources:
       ou_sigma_v: 0.08
       ou_sigma_steer: 0.08
 
-  - name: "exploratory"
+  - name: "exploratory_wall_physics"
     kind: "smooth_exploratory"
-    weight: 0.10
+    weight: 0.15
+    terminate_on_collision: false
     sensor_noise_prob: 0.50
-    primitive_min_steps: 8
-    primitive_max_steps: 30
-    uniform_random_prob: 0.25
+    primitive_min_steps: 10
+    primitive_max_steps: 35
+    uniform_random_prob: 0.15
