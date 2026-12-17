@@ -1,6 +1,6 @@
 # Ackermann Follow (MuJoCo)
 
-Clean MuJoCo-native workspace for 4-wheel Ackermann target following (`1.00 m` goal distance) with modular RL & World-Model algorithms (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`) over a `400-D` sensor input (`64` front camera depth rays + `64` RGB-D target-detection mask rays + `270` planar `270°` LiDAR rays + `2` proprioception states).
+Clean MuJoCo-native workspace for 4-wheel Ackermann target following (`1.00 m` goal distance) with modular RL & World-Model algorithms (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`) over a `400-D` sensor input (`64` front camera depth rays + `64` RGB-D target-detection mask rays + `270` planar LiDAR rays (`[-135°, +135°]`) + `2` proprioception states).
 
 ## Directory Structure
 

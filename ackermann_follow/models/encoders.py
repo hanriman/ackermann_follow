@@ -11,6 +11,14 @@ from torch import nn
 from ackermann_follow.config import RobotConfig, get_robot_config
 
 
+def _pad_to_multiple_1d(x: torch.Tensor, size: int) -> torch.Tensor:
+    """Right-pad the last dim so adaptive pooling to `size` bins is MPS-safe."""
+    pad = (-x.shape[-1]) % size
+    if pad:
+        x = F.pad(x, (0, pad), mode="replicate")
+    return x
+
+
 def layer_init(layer: nn.Module, std: float = math.sqrt(2), bias_const: float = 0.0) -> nn.Module:
     """Orthogonal weight initialization with constant bias."""
     nn.init.orthogonal_(layer.weight, std)
@@ -175,10 +183,11 @@ class SpatialSensorEncoder(nn.Module):
         cam_coord = self.cam_angles.unsqueeze(0).expand_as(cam_prox)
         cam_in = torch.stack([cam_prox, cam_mask, cam_coord], dim=1)
         cam_conv_raw = self.cam_conv(cam_in)
+        cam_pool_in = _pad_to_multiple_1d(cam_conv_raw, 4)
         cam_conv_out = torch.cat(
             [
-                F.adaptive_max_pool1d(cam_conv_raw, 4).flatten(start_dim=1),
-                F.adaptive_avg_pool1d(cam_conv_raw, 4).flatten(start_dim=1),
+                F.adaptive_max_pool1d(cam_pool_in, 4).flatten(start_dim=1),
+                F.adaptive_avg_pool1d(cam_pool_in, 4).flatten(start_dim=1),
             ],
             dim=-1,
         )
@@ -189,7 +198,9 @@ class SpatialSensorEncoder(nn.Module):
         lidar_soft_cos = (lidar_w * self.lidar_cos).sum(dim=-1, keepdim=True)
         lidar_soft_sin = (lidar_w * self.lidar_sin).sum(dim=-1, keepdim=True)
         lidar_max_prox = lidar_prox.max(dim=-1, keepdim=True).values
-        lidar_sectors = F.adaptive_max_pool1d(lidar_prox.unsqueeze(1), 8).squeeze(1)
+        lidar_sectors = F.adaptive_max_pool1d(
+            _pad_to_multiple_1d(lidar_prox.unsqueeze(1), 8), 8
+        ).squeeze(1)
         lidar_polar = torch.cat(
             [lidar_soft_cos, lidar_soft_sin, lidar_max_prox, lidar_sectors], dim=-1
         )
@@ -198,10 +209,11 @@ class SpatialSensorEncoder(nn.Module):
         lidar_sin_exp = self.lidar_sin.unsqueeze(0).expand_as(lidar_prox)
         lidar_in = torch.stack([lidar_prox, lidar_cos_exp, lidar_sin_exp], dim=1)
         lidar_conv_raw = self.lidar_conv(lidar_in)
+        lidar_pool_in = _pad_to_multiple_1d(lidar_conv_raw, 8)
         lidar_conv_out = torch.cat(
             [
-                F.adaptive_max_pool1d(lidar_conv_raw, 8).flatten(start_dim=1),
-                F.adaptive_avg_pool1d(lidar_conv_raw, 8).flatten(start_dim=1),
+                F.adaptive_max_pool1d(lidar_pool_in, 8).flatten(start_dim=1),
+                F.adaptive_avg_pool1d(lidar_pool_in, 8).flatten(start_dim=1),
             ],
             dim=-1,
         )

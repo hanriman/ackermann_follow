@@ -4,18 +4,75 @@ Reverse-chronological record (**latest at the top**) of all architectural design
 
 ---
 
+## Current Best `270°` LiDAR (`400-D`) Benchmarks (`1.00 m` Goal, Held-Out `seed=5000`, 7 Stages × 10 Episodes)
+
+Post-`93c90f0` controlled runs on Apple M4 Pro (`24 GB` RAM, `seed=42`, `2.4M` steps/arm), evaluated on disjoint held-out `seed=5000` (`10` episodes/stage):
+
+| Arm | Run Dir | Checkpoint | Mode | Clean Mixed | Clean Front | Clean Lost (S1,S5,S6) | Noisy Mixed | Noisy Lost | Clean Mixed MAE / FOV / Coll |
+| :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Arm 1 — `gru_ppo`** | `exp_20261217_200118_mac_270_gru_ppo_s42` | `best`/`latest` | From scratch | `+825.02` | `+883.02` | `+359.13` | `+844.67` | `+317.69` | `0.68 m` / `74.7%` / `20.0%` |
+| **Arm 2 — `lewm_rl_modelfree`** | `exp_20261217_202337_mac_270_lewm_ppo_s42` | `best` | Online LeWM | **`+1093.45`** | **`+1153.59`** | **`+873.86`** (`0.0%` Coll) | `+997.62` | **`+895.50`** (`0.0%` Coll) | **`0.41 m`** / `86.0%` / **`5.7%`** |
+| **Arm 2 — `lewm_rl_modelfree`** | `exp_20261217_202337_mac_270_lewm_ppo_s42` | `latest` | Online LeWM | `+1044.32` | `+1078.41` | `+778.60` | **`+1013.44`** (`5.7%` Coll) | `+849.93` | `0.45 m` / `85.8%` / `8.6%` |
+| **Arm 3 — Pretrained LeWM** | `exp_20261217_205331_mac_270_lewm_pretrained_ppo_s42` | `best` | Offline `lewm` → `--warm-start-wm` | `+972.08` | `+1026.47` | `+758.52` | `+1005.99` | `+710.53` | `0.42 m` / `86.2%` / `17.1%` |
+| **Arm 3 — Pretrained LeWM** | `exp_20261217_205331_mac_270_lewm_pretrained_ppo_s42` | `latest` | Offline `lewm` → `--warm-start-wm` | `+977.72` | `+991.02` | `+870.68` | `+1009.68` | `+840.81` | `0.42 m` / `85.5%` / `15.7%` |
+
+---
+
+## 2026-12-17 (M4 Pro Benchmark) — `270°` LiDAR (`400-D`) 3-Arm Comparison (`93c90f0`)
+
+### Pre-Flight Verification
+- Pulled `93c90f0`, wiped `outputs/experiments/*`, `outputs/datasets/*`, `outputs/video/*`, ran `uv sync --extra dev`, `ruff check` (clean), and `pytest tests/` (**`42 passed`**).
+- **MPS Adaptive-Pool Crash Fix:** the new `270 → 90 → 30` LiDAR conv output is not divisible by the `8` adaptive-pool bins, causing all 11 MPS device tests to fail with `Adaptive pool MPS: input sizes must be divisible by output sizes`. Added `_pad_to_multiple_1d()` replicate right-padding before every adaptive max/avg pool in `SpatialSensorEncoder` (no-op for camera `16`-ray and 360-ray tensors); lint and full test suite then passed.
+- Ran sequentially on Apple M4 Pro (`24 GB`, `seed=42`, `2.4M` steps/arm): PPO and data collection on `--num-envs 8 --vec-env async --torch-threads 2 --device cpu`; offline `lewm` pretraining on `--device mps`.
+
+### Arm Training Summary
+| Arm | Algo | Run Dir | Steps | Wall Time | Med SPS | Graduation (S2 / S3 / S4 / S5 / S6 / S7) |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| Arm 1 | `gru_ppo` | `exp_20261217_200118_mac_270_gru_ppo_s42` | `2,396,160` | `1337.1 s` (`22m17s`) | `1839` | `393k / 675k / 876k / 1204k / 1957k / 2007k` |
+| Arm 2 | `lewm_rl_modelfree` | `exp_20261217_202337_mac_270_lewm_ppo_s42` | `2,396,160` | `1425.5 s` (`23m45s`) | `1701` | `344k / 667k / 819k / 1011k / 1470k / 1540k` |
+| Pretrain | `lewm` (offline) | `exp_20261217_204826_mac_270_lewm_pretrain` | `399,360` (`400k`) | `303.9 s` | `1652` | — (`--start-stage 7`) |
+| Arm 3 | `lewm_rl_modelfree --warm-start-wm` | `exp_20261217_205331_mac_270_lewm_pretrained_ppo_s42` | `2,396,160` | `1416.7 s` (`23m37s`) | `1746` | `258k / 536k / 962k / 1155k / 1196k / 1241k` |
+
+- **Curriculum takeaway:** Arm 3 (pretrained LeWM + GRU-PPO) graduated earliest overall (`S2=258k`, `S3=536k`, `S6=1196k`, `S7=1241k`, ~770k steps ahead of `gru_ppo`), while online LeWM (Arm 2) also beat baseline on S2–S7 and achieved the best final held-out policy.
+
+### Dataset & Offline World-Model Health
+- **`outputs/datasets/ackbot_7stage_1m_270_mixed_280k`:** collected in `~40 s` (`~8.3–8.8k SPS`, 8 async envs) from Arm 1 checkpoints; `280,000` `float16` transitions (`40,000`/stage across S1..S7, `620` episodes, `100.23 MB`, `finite_check: true`, `collision_transitions=2,648`, `terminated_transitions=42`).
+- **Source mix (`dataset_report.json`):** `expert` `98k` (217 eps, 17 coll transitions, mean rew `1.3539`, FOV `76.5%`), `noisy_expert` `84k` (158 eps, 20 coll, `0.8513`, FOV `57.0%`), `mid_checkpoints` `56k` (133 eps, 5 coll, `0.7368`, FOV `59.3%`), and **`exploratory_wall_physics`** `42k` (112 eps, **`2,606` collision transitions with `0` terminations**, mean rew `-1.643`) confirming the non-terminating rigid-wall contact transitions requested for offline `lewm` pretraining.
+- **Offline `lewm` pretrain (TensorBoard `losses/*` at step `399k`):** `jepa_pred` `0.4436 → 0.1844` (min `0.1665`), `sigreg` `0.5321 → 0.0327`, `z_std` (logged as `losses/entropy` for `lewm`) `0.5322 → 1.0043`, `done_loss` `0.6354 → 0.0005`.
+- **Online auxiliary JEPA loss:** Arm 2 `losses/jepa_aux` `0.4512 → 0.2344`; Arm 3 `losses/jepa_aux` `0.3459 → 0.2079` (started from pretrained WM weights).
+
+### Clean Held-Out Evaluation (`seed=5000`, `episodes=10`/stage, `benchmark_270_clean.json`)
+- **Mixed 7-Stage:** Arm 2 (`best`) `+1093.45` (`0.41 m` MAE, `86.0%` FOV, **`5.7%` Coll**) > Arm 2 (`latest`) `+1044.32` (`0.45 m`, `85.8%`, `8.6%`) > Arm 3 (`latest`/`best`) `+977.72` / `+972.08` (`0.42 m`, `86.2%`, `17.1%`/`15.7%`) > Arm 1 `+825.02` (`0.68 m`, `74.7%`, `20.0%`).
+- **Front-Spawn 7-Stage:** Arm 2 (`best`) `+1153.59` (`0.32 m`, `89.9%` FOV, `5.7%` Coll), Arm 2 (`latest`) `+1078.41`, Arm 3 (`best`) `+1026.47`, Arm 1 `+883.02`.
+- **Target-Lost Recovery (`force_lost_spawn=True`, Stages 1, 5, 6):** Arm 2 (`best`) **`+873.86`** (`0.78 m` MAE, `75.2%` FOV, **`0.0%` Coll**) > Arm 3 (`latest`) `+870.68` (`0.71 m`, `77.2%`, `6.7%` Coll) > Arm 2 (`latest`) `+778.60` > Arm 3 (`best`) `+758.52` (`16.7%` Coll) > Arm 1 **`+359.13`** (`2.10 m` MAE, `30.7%` FOV, `3.3%` Coll).
+- **Key finding:** Removing the `360°` rear LiDAR (now `90°` rear blind zone) exposed baseline `gru_ppo`'s failure to recover from behind-car target-loss (`+359.13` vs `+873.86` for online LeWM, a `+514.7` gap), while both LeWM arms preserved strong POMDP recovery.
+
+### Noisy Held-Out Evaluation (`--sensor-noise`, `seed=5000`, `episodes=10`/stage, `benchmark_270_noisy.json`)
+- **Mixed 7-Stage:** Arm 2 (`latest`) `+1013.44` (`0.57 m`, `85.3%` FOV, `5.7%` Coll), Arm 3 (`latest`/`best`) `+1009.68` / `+1005.99` (`0.42 m`, `87.0%` FOV, `14.3%`/`10.0%` Coll), Arm 2 (`best`) `+997.62` (`0.51 m`, `85.8%`, `12.9%`), Arm 1 `+844.67` (`0.67 m`, `72.4%`, `15.7%`).
+- **Front-Spawn 7-Stage:** Arm 3 (`best`) `+1055.98` (`0.38 m`), Arm 2 (`latest`) `+1053.72`, Arm 2 (`best`) `+1038.23`, Arm 1 `+939.37`.
+- **Target-Lost Recovery (`--sensor-noise`):** Arm 2 (`best`) **`+895.50`** (`0.75 m` MAE, `77.1%` FOV, **`0.0%` Coll**), Arm 2 (`latest`) `+849.93` (`3.3%` Coll), Arm 3 (`latest`) `+840.81` (`10.0%` Coll), Arm 1 `+317.69` (`2.20 m` MAE, `29.5%` FOV, `0.0%` Coll).
+
+### Recorded Showcase Videos (`outputs/video/`)
+- `mac_270_gru_ppo_best_s5000.mp4` (Arm 1, Stages 1..7, `seed=5000`)
+- `mac_270_lewm_ppo_best_s5000.mp4` (Arm 2, Stages 1..7, `seed=5000`)
+- `mac_270_lewm_pretrained_ppo_best_s5000.mp4` (Arm 3, Stages 1..7, `seed=5000`)
+- `mac_270_lewm_ppo_custom_scenarios.mp4` (Arm 2 best, 5 custom edge-case scenarios)
+
+---
+
 ## 2026-12-17 — Clean `270°` LiDAR (`400-D`) Reset, Non-Terminating Wall-Contact Pretraining, & H-JEPA Removal
 
 - **Motivation:** Following supervisor feedback (`360°` rear LiDAR leaks behind-car target bearing instead of testing genuine POMDP memory/recovery) and the post-fix M4 Pro results below (where flat `lewm_rl_modelfree` decisively beat both `gru_ppo` and `hjepa_gru_ppo` on Target-Lost Recovery at `3.3%` Coll), we reset all prior `360°`/`490-D` artifacts for a clean `270°` benchmark focused on **`gru_ppo` vs. Online `lewm_rl_modelfree` vs. Pretrained `lewm` (`--warm-start-wm`)**.
 - **Design & Engineering Changes:**
   - **`270°` Planar LiDAR (`400-D` Contract):** Changed `configs/robot_params.yaml`, `spec.txt`, and `RobotConfig` to `fov_deg: 270.0`, `samples: 270` (`[-135°, +135°]` centered on `+X`, leaving a `90°` rear blind zone), shrinking obs to `400-D` (`64` depth + `64` mask + `270` LiDAR + `2` state).
   - **Non-Circular Encoder & Edge-Safe Noise:** Updated `SpatialSensorEncoder` (`encoders.py`) to use standard zero-padded `Conv1d` + `F.adaptive_max_pool1d(8)` for `< 360°` arcs (never wrapping `-135°` into `+135°`), and updated `_get_obs()` yaw-roll jitter to pad vacated edge rays with `lidar_range_max` instead of wrapping.
+  - **MPS Adaptive-Pool Crash Fix (`encoders.py`):** `270 → 90 → 30` LiDAR conv outputs are not divisible by the `8` pooling bins, which raises `Adaptive pool MPS: input sizes must be divisible by output sizes` on Apple MPS (failed all 11 MPS device tests). Added `_pad_to_multiple_1d()` replicate right-padding before every `adaptive_max_pool1d` / `adaptive_avg_pool1d` call (no-op for divisible 360-ray tensors and camera `16`-ray outputs); `42 passed` + `ruff` clean.
   - **Non-Terminating Wall-Contact Physics for `lewm` Pretraining:** Added `terminate_on_collision: bool = True` on `MuJoCoAckermannFollowEnv` + `set_terminate_on_collision()`, wired into `scripts/collect_data.py` and `configs/data_collection.yaml` (`exploratory_wall_physics`, `15%` weight, `terminate_on_collision: false`) so `lewm` learns multi-step rigid-wall contact invariance (*forward command against wall keeps car blocked without penetration*), while RL arms still terminate on collision.
   - **Codebase Streamlining & Pretraining Plumbing:** Removed `hjepa*` modules/configs/planner (`hjepa.py`, `hjepa_gru_ppo.py`, `hjepa_tdmpc2.py`, `HierarchicalMPPIPlanner`), added `stage_balanced: true` for offline `lewm` pretraining (`configs/algos/lewm.yaml`), strict-validated `load_world_model_weights()`, and added `--freeze-wm` / `--jepa-aux-coef` CLI overrides to `scripts/train.py`.
 
 ---
 
-## Current Best Benchmarks (`360°` / `1.00 m` Legacy Archive, Held-Out `seed=5000`, 7 Stages × 10 Episodes = 70 Episodes)
+## Historical Pre-`270°` Benchmarks (`360°` / `1.00 m` Legacy Archive, Held-Out `seed=5000`, 7 Stages × 10 Episodes = 70 Episodes)
 
 Post-fix (`eb1cae9`) controlled runs trained sequentially on Apple M4 Pro (`24 GB` RAM, `seed=42`) and evaluated on disjoint held-out `seed=5000` (`episodes=10` per stage). All `outputs/` artifacts from pre-fix runs were wiped prior to these runs.
 

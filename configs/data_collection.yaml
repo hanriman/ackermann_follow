@@ -15,7 +15,7 @@ sources:
     kind: "checkpoint"
     weight: 0.35
     terminate_on_collision: true
-    checkpoint: "outputs/experiments/<clean_270_gru_ppo_run>/checkpoints/best_model.pt"
+    checkpoint: "outputs/experiments/exp_20261217_200118_mac_270_gru_ppo_s42/checkpoints/best_model.pt"
     sensor_noise_prob: 0.50
     action_noise:
       type: "gaussian"
@@ -26,7 +26,7 @@ sources:
     kind: "checkpoint"
     weight: 0.30
     terminate_on_collision: true
-    checkpoint: "outputs/experiments/<clean_270_gru_ppo_run>/checkpoints/best_model.pt"
+    checkpoint: "outputs/experiments/exp_20261217_200118_mac_270_gru_ppo_s42/checkpoints/best_model.pt"
     sensor_noise_prob: 1.00
     action_noise:
       type: "ou_burst"
@@ -42,9 +42,9 @@ sources:
     weight: 0.20
     terminate_on_collision: true
     checkpoints:
-      - "outputs/experiments/<clean_270_gru_ppo_run>/checkpoints/graduated_stage_1.pt"
-      - "outputs/experiments/<clean_270_gru_ppo_run>/checkpoints/graduated_stage_3.pt"
-      - "outputs/experiments/<clean_270_gru_ppo_run>/checkpoints/graduated_stage_5.pt"
+      - "outputs/experiments/exp_20261217_200118_mac_270_gru_ppo_s42/checkpoints/graduated_stage_1.pt"
+      - "outputs/experiments/exp_20261217_200118_mac_270_gru_ppo_s42/checkpoints/graduated_stage_3.pt"
+      - "outputs/experiments/exp_20261217_200118_mac_270_gru_ppo_s42/checkpoints/graduated_stage_5.pt"
     sensor_noise_prob: 0.50
     action_noise:
       type: "ou"

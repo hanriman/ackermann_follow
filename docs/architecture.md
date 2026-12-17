@@ -27,7 +27,7 @@ Defined in `ackermann_follow/config.py` (`RobotConfig`) and `configs/robot_param
 Every algorithm (`gru_ppo`, `lewm`, `lewm_rl_modelfree`, `lewm_tdmpc2`) shares `SpatialSensorEncoder`:
 
 1. **Proximity Inversion (`1.0 - range_norm`):** Converts empty max-range rays to `0.0` and close hits to `~1.0` so thin targets produce strong activations against empty space.
-2. **Thin-Target-Preserving Pooling & Target-Locked Polar Features:** A human leg (`r = 0.09 m`) at `2.0 m` subtends only `~5°` (~4 camera rays / ~5 LiDAR rays). Both 1D CNN branches concatenate `AdaptiveMaxPool1d` + `AdaptiveAvgPool1d`:
+2. **Thin-Target-Preserving Pooling & Target-Locked Polar Features:** A human leg (`r = 0.09 m`) at `2.0 m` subtends only `~5°` (~4 camera rays / ~5 LiDAR rays). Both 1D CNN branches concatenate `AdaptiveMaxPool1d` + `AdaptiveAvgPool1d` (with replicate right-padding to a multiple of the bin count so adaptive pooling is MPS-safe on non-divisible 270-ray outputs):
    * **Camera:** `3`-channel CoordConv `[cam_prox, cam_mask, cam_coord]` (`64 → 32 → 16` → `MaxPool(4) + AvgPool(4)` → `256-D`) + `6` target-locked polar features (`target_soft_bearing`, `target_prox`, `target_vis`, symmetric right/center/left obstacle maxima).
    * **LiDAR:** Non-circular zero-padded 1D CoordConv (`[-135°, +135°]`, `270 → 90 → 30` → `MaxPool(8) + AvgPool(8)` → `512-D`; uses `_CircularConv1d` automatically if `fov_deg >= 359.5°`) + `11` polar features (`soft_cos`, `soft_sin`, `max_prox`, `adaptive_max_pool1d(8)` sector maxima).
    * **State:** `2 → 16` MLP → fused `144 → 128-D` spatial embedding.
